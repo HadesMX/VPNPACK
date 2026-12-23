@@ -1,0 +1,39 @@
+#!/bin/bash
+# Instalador propio para Ubuntu 22.04/24.04 - codigo original.
+# Uso (cuando este en tu GitHub):
+#   apt-get update && apt-get install -y ca-certificates curl wget \
+#     && wget https://raw.githubusercontent.com/HadesMX/vpnpack/main/install \
+#     && bash install && vpnpack
+set -e
+MARCA="${MARCA:-VPNPACK}"
+REPO_URL="https://raw.githubusercontent.com/HadesMX/vpnpack/main"  
+BASE="/opt/vpnpack"
+
+[ "$(id -u)" -eq 0 ] || { echo "Ejecuta como root"; exit 1; }
+. /etc/os-release
+case "$ID" in ubuntu|debian) ;; *) echo "Pensado para Ubuntu/Debian"; exit 1;; esac
+
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl wget python3 iproute2 procps
+
+mkdir -p "$BASE" /etc/vpnpack
+# Si los archivos vienen junto al instalador (ZIP/local), se usan esos;
+# si no, se descargan del repo.
+DIR="$(cd "$(dirname "$0")" && pwd)"
+for f in vpnpack/vpnpack vpnpack/wsproxy.py vpnpack/limitar.sh; do
+    destino="$BASE/$(basename "$f")"
+    if [ -f "$DIR/$f" ]; then
+        cp "$DIR/$f" "$destino"
+    else
+        curl -fsSL "$REPO_URL/$f" -o "$destino"
+    fi
+done
+chmod +x "$BASE/vpnpack" "$BASE/wsproxy.py" "$BASE/limitar.sh"
+install -m 755 "$BASE/vpnpack" /usr/local/bin/vpnpack
+touch /etc/vpnpack/usuarios.db
+
+echo "=================================================="
+echo "  $MARCA instalado"
+echo "  Entra al menu con:  vpnpack"
+echo "  IP: $(curl -4 -s --max-time 5 ifconfig.me || hostname -I | awk '{print $1}')"
+echo "=================================================="
