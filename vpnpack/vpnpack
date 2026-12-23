@@ -85,8 +85,7 @@ estado() {
     fila_servicios "WS Python" "vpnpack-ws" "vpnpack-wsproxy|wsproxy" "8080" \
                    "V2Ray/Xray" "xray" "xray|v2ray" "8443"
     fila_servicios "SlowDNS" "" "dnstt" "53" \
-                   "Shadowsocks" "shadowsocks-libev" "ss-server|shadowsocks" "8388"
-    fila_servicios "Fail2ban" "fail2ban" "fail2ban" ""
+                   "Fail2ban" "fail2ban" "fail2ban" ""
 }
 
 barra() { # porcentaje -> barra de 20 bloques █░
@@ -594,33 +593,17 @@ proto_slowdns() {
     pausa
 }
 
-proto_ssr() {
-    echo -e "${A}ShadowsocksR original esta abandonado; se ofrece Shadowsocks (libev).${N}"
-    local op p clave; op=$(servicio_menu)
-    case "$op" in
-        1) p=$(preguntar_puerto 8388); read -rsp "Contraseña: " clave; echo
-           instalar_paquetes shadowsocks-libev
-           cat > /etc/shadowsocks-libev/config.json <<EOF
-{"server":"0.0.0.0","server_port":$p,"password":"$clave","timeout":300,"method":"aes-256-gcm","mode":"tcp_and_udp"}
-EOF
-           abrir_puerto "$p/tcp"; abrir_puerto "$p/udp"
-           systemctl enable --now shadowsocks-libev; systemctl restart shadowsocks-libev ;;
-        2) systemctl disable --now shadowsocks-libev ;;
-        3) echo "Reinstala con la opcion 1 y el puerto nuevo." ;;
-    esac
-    pausa
-}
 
 menu_protocolos() {
     while true; do
         encabezado; estado
         echo " 1) OpenSSH        2) SSL/TLS       3) WebSocket py"
-        echo " 4) V2Ray/Xray     5) SlowDNS       6) Shadowsocks"
+        echo " 4) V2Ray/Xray     5) SlowDNS"
         echo " 0) Volver"
         read -rp "Opcion: " op
         case "$op" in
             1) proto_openssh;; 2) proto_stunnel;; 3) proto_ws;;
-            4) proto_xray;; 5) proto_slowdns;; 6) proto_ssr;;
+            4) proto_xray;; 5) proto_slowdns;;
             0) return;;
         esac
     done
@@ -839,15 +822,15 @@ menu_principal() {
     seccion "PROTOCOLOS"
     opciones 8  "OpenSSH"               9  "SSL/TLS (stunnel)"
     opciones 10 "WebSocket Python"      11 "V2Ray/Xray"
-    opciones 12 "SlowDNS"               13 "Shadowsocks"
+    opciones 12 "SlowDNS"
 
     seccion "HERRAMIENTAS"
-    opciones 14 "Puertos / firewall"    15 "Prueba de velocidad"
-    opciones 16 "Fail2ban"              17 "Bot de Telegram"
-    opciones 18 "Banner SSH"
+    opciones 13 "Puertos / firewall"    14 "Prueba de velocidad"
+    opciones 15 "Fail2ban"              16 "Bot de Telegram"
+    opciones 17 "Banner SSH"
 
     seccion "SISTEMA"
-    opciones 19 "Actualizar script"     20 "Desinstalar panel"
+    opciones 18 "Actualizar script"     19 "Desinstalar panel"
     opciones 0  "Salir"
     echo
 }
@@ -862,11 +845,11 @@ while true; do
         7) activar_limitador;;
         8) proto_openssh;;        9) proto_stunnel;;
         10) proto_ws;;            11) proto_xray;;
-        12) proto_slowdns;;       13) proto_ssr;;
-        14) herramienta_puertos;; 15) herramienta_speed;;
-        16) herramienta_fail2ban;; 17) herramienta_bot;;
-        18) herramienta_banner;;
-        19) herramienta_actualizar;; 20) herramienta_desinstalar;;
+        12) proto_slowdns;;
+        13) herramienta_puertos;; 14) herramienta_speed;;
+        15) herramienta_fail2ban;; 16) herramienta_bot;;
+        17) herramienta_banner;;
+        18) herramienta_actualizar;; 19) herramienta_desinstalar;;
         0) exit 0;;
     esac
 done

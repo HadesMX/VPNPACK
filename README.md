@@ -23,8 +23,8 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   eliminar vencidos y limitador automatico con systemd timer
   (cierra sesiones que pasen el limite y bloquea vencidos).
 - **Protocolos** (instalar/activar/desactivar/cambiar puerto, systemd):
-  (VLESS, entrega el enlace), Shadowsocks (libev; el SSR original esta
-  abandonado) y SlowDNS (pendiente de dominio con registro NS).
+  OpenSSH, SSL/TLS (stunnel), WebSocket Python, V2Ray/Xray (VMess y VLESS,
+  entrega el enlace) y SlowDNS (pendiente de dominio con registro NS).
 - **Herramientas**: puertos/firewall, prueba de velocidad, fail2ban,
   script desde el repo y desinstalar el panel (no borra protocolos
   ni usuarios).
