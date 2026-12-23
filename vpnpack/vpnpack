@@ -78,12 +78,27 @@ fila_servicios() { # nombre unidad proceso defecto [nombre unidad proceso defect
     echo
 }
 
+# V2Ray va detras de Nginx: ON solo si Xray y Nginx estan activos,
+# y el puerto que se muestra es el publico de Nginx (no el interno).
+celda_v2ray() {
+    local puerto="" estado="OFF" color="$R" texto_puerto="—"
+    if [ -f "$CONF/v2ray.nginx" ]; then
+        read -r puerto _ _ < "$CONF/v2ray.nginx" 2>/dev/null
+    fi
+    case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
+    if systemctl is-active --quiet xray 2>/dev/null \
+       && systemctl is-active --quiet nginx 2>/dev/null; then
+        estado="ON"; color="$V"; texto_puerto=":$puerto"
+    fi
+    printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "V2Ray+Nginx" "$texto_puerto"
+}
+
 estado() {
     printf " ${V}ESTADO AHORA${N}\n"
     fila_servicios "OpenSSH" "ssh" "sshd" "22" \
                    "SSL/TLS" "stunnel4" "stunnel" "443"
-    fila_servicios "WS Python" "vpnpack-ws" "vpnpack-wsproxy|wsproxy" "8080" \
-                   "V2Ray/Xray" "xray" "xray|v2ray" "8443"
+    celda_servicio "WS Python" "vpnpack-ws" "vpnpack-wsproxy|wsproxy" "8080"
+    celda_v2ray; echo
     fila_servicios "SlowDNS" "" "dnstt" "53" \
                    "Fail2ban" "fail2ban" "fail2ban" ""
 }
@@ -318,24 +333,111 @@ EOF
     pausa
 }
 
-# ---------------- V2Ray/Xray: usuarios VMess y VLESS ----------------
+# ---------------- V2Ray/Xray detras de Nginx ----------------
+# Compatible con la app X CLOUD: VMess/VLESS por WebSocket.
+# Xray escucha SOLO en 127.0.0.1 (puertos internos) y Nginx es la
+# puerta publica: /vless -> Xray VLESS, /vmess -> Xray VMess.
 # Registro: /etc/vpnpack/v2ray.db  ->  nombre:uuid:vence:protocolo
 # (registros viejos de 3 campos se leen como vless)
+# Puertos internos: /etc/vpnpack/v2ray.puertos -> "vless vmess"
+# Nginx: /etc/vpnpack/v2ray.nginx -> "puerto_publico dominio tls"
+# (dominio "-" = sin dominio; tls 1 = Let's Encrypt, 0 = sin TLS)
 DBV="$CONF/v2ray.db"
 PUERTOSV="$CONF/v2ray.puertos"
+NGINXV="$CONF/v2ray.nginx"
 XRAY_CONF="/usr/local/etc/xray/config.json"
+NGINX_SITIO="/etc/nginx/sites-available/vpnpack-v2ray"
+NGINX_ACTIVO="/etc/nginx/sites-enabled/vpnpack-v2ray"
 
-xray_puertos() { # imprime "puerto_vless puerto_vmess"
+xray_puertos() { # puertos INTERNOS: imprime "puerto_vless puerto_vmess"
     local pv="" pm=""
     if [ -f "$PUERTOSV" ]; then
         read -r pv pm < "$PUERTOSV" 2>/dev/null
     fi
-    case "$pv" in ''|*[!0-9]*) pv=8443 ;; esac
+    case "$pv" in ''|*[!0-9]*) pv=10001 ;; esac
     case "$pm" in ''|*[!0-9]*) pm=$((pv + 1)) ;; esac
     echo "$pv $pm"
 }
 
+nginx_v2ray_conf() { # imprime "puerto_publico dominio tls"
+    local puerto="" dominio="" tls=""
+    if [ -f "$NGINXV" ]; then
+        read -r puerto dominio tls < "$NGINXV" 2>/dev/null
+    fi
+    case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
+    [ -n "$dominio" ] || dominio="-"
+    case "$tls" in 1) ;; *) tls=0 ;; esac
+    echo "$puerto $dominio $tls"
+}
+
 xray_instalado() { command -v xray >/dev/null 2>&1; }
+nginx_instalado() { command -v nginx >/dev/null 2>&1; }
+
+# 0 si el puerto TCP esta libre o lo escucha el propio Nginx.
+puerto_libre_o_nginx() {
+    local ocupantes
+    ocupantes=$(ss -tlnp 2>/dev/null | awk -v p=":$1" '$4 ~ p"$" {print}')
+    [ -z "$ocupantes" ] && return 0
+    echo "$ocupantes" | grep -qv nginx && return 1
+    return 0
+}
+
+# Escribe el sitio Nginx de V2Ray (sin recargar). $1 puerto publico
+# $2 dominio o "-"  $3 tls 0/1. Devuelve 1 si nginx -t no valida.
+nginx_v2ray_escribir() {
+    local puerto="$1" dominio="$2" tls="$3" pv pm server_name ssl=""
+    read -r pv pm <<EOF
+$(xray_puertos)
+EOF
+    if [ "$dominio" = "-" ]; then server_name="_"; else server_name="$dominio"; fi
+    if [ "$tls" = "1" ]; then
+        ssl="    listen $puerto ssl;
+    ssl_certificate /etc/letsencrypt/live/$dominio/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$dominio/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;"
+    else
+        ssl="    listen $puerto;"
+    fi
+    mkdir -p "$(dirname "$NGINX_SITIO")" "$(dirname "$NGINX_ACTIVO")"
+    cat > "$NGINX_SITIO.tmp" <<EOF
+# $MARCA - V2Ray/Xray detras de Nginx (WebSocket, app X CLOUD)
+server {
+$ssl
+    server_name $server_name;
+
+    location /vless {
+        proxy_pass http://127.0.0.1:$pv;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    location /vmess {
+        proxy_pass http://127.0.0.1:$pm;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    location / {
+        return 404;
+    }
+}
+EOF
+    mv "$NGINX_SITIO.tmp" "$NGINX_SITIO"
+    ln -sf "$NGINX_SITIO" "$NGINX_ACTIVO"
+    nginx -t >/dev/null 2>&1
+}
 
 # Regenera config.json con los clientes vigentes de ambos protocolos.
 # Solo reinicia Xray si esta instalado y activo.
@@ -360,39 +462,54 @@ EOF
             sep_v=","
         fi
     done < "$DBV"
-    if [ -n "$clientes_vless" ]; then
-        inbounds="{\"tag\":\"vless-in\",\"port\":$pv,\"protocol\":\"vless\",\"settings\":{\"clients\":[$clientes_vless],\"decryption\":\"none\"},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"none\"}}"
-    fi
-    if [ -n "$clientes_vmess" ]; then
-        [ -n "$inbounds" ] && inbounds="${inbounds},"
-        inbounds="${inbounds}{\"tag\":\"vmess-in\",\"port\":$pm,\"protocol\":\"vmess\",\"settings\":{\"clients\":[$clientes_vmess]},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"none\"}}"
-    fi
-    # Sin clientes vigentes: inbound VLESS vacio para que Xray arranque igual.
-    if [ -z "$inbounds" ]; then
-        inbounds="{\"tag\":\"vless-in\",\"port\":$pv,\"protocol\":\"vless\",\"settings\":{\"clients\":[],\"decryption\":\"none\"},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"none\"}}"
-    fi
+    # Ambos inbounds siempre (aunque sin clientes) para que las rutas
+    # /vless y /vmess de Nginx existan; solo en 127.0.0.1, WebSocket.
+    inbounds="{\"tag\":\"vless-in\",\"listen\":\"127.0.0.1\",\"port\":$pv,\"protocol\":\"vless\",\"settings\":{\"clients\":[$clientes_vless],\"decryption\":\"none\"},\"streamSettings\":{\"network\":\"ws\",\"security\":\"none\",\"wsSettings\":{\"path\":\"/vless\"}}}"
+    inbounds="${inbounds},{\"tag\":\"vmess-in\",\"listen\":\"127.0.0.1\",\"port\":$pm,\"protocol\":\"vmess\",\"settings\":{\"clients\":[$clientes_vmess]},\"streamSettings\":{\"network\":\"ws\",\"security\":\"none\",\"wsSettings\":{\"path\":\"/vmess\"}}}"
     cat > "$XRAY_CONF.tmp" <<EOF
 {"log":{"loglevel":"warning"},
 "inbounds":[$inbounds],
 "outbounds":[{"protocol":"freedom"}]}
 EOF
+    # Validar antes de aplicar; si no valida, se conserva la anterior.
+    if xray_instalado; then
+        if ! xray run -test -config "$XRAY_CONF.tmp" >/dev/null 2>&1; then
+            echo -e "${R}La config de Xray no valido; se conserva la anterior.${N}"
+            rm -f "$XRAY_CONF.tmp"
+            return 1
+        fi
+    fi
     mv "$XRAY_CONF.tmp" "$XRAY_CONF"
     if xray_instalado && systemctl is-active --quiet xray 2>/dev/null; then
         systemctl restart xray
     fi
 }
 
-v2ray_enlace() { # nombre uuid protocolo
-    local nombre="$1" uuid="$2" proto="$3" pv pm ip json
-    read -r pv pm <<EOF
-$(xray_puertos)
+v2ray_enlace() { # nombre uuid protocolo (via Nginx, WebSocket)
+    local nombre="$1" uuid="$2" proto="$3"
+    local puerto dominio tls direccion host sni="" alpn="" seguridad json
+    read -r puerto dominio tls <<EOF
+$(nginx_v2ray_conf)
 EOF
-    ip=$(ip_publica)
-    if [ "$proto" = "vmess" ]; then
-        json="{\"v\":\"2\",\"ps\":\"$MARCA-$nombre\",\"add\":\"$ip\",\"port\":\"$pm\",\"id\":\"$uuid\",\"aid\":\"0\",\"scy\":\"auto\",\"net\":\"tcp\",\"type\":\"none\",\"host\":\"\",\"path\":\"\",\"tls\":\"\"}"
-        echo "vmess://$(printf '%s' "$json" | base64 -w0)"
+    if [ "$dominio" = "-" ]; then
+        direccion=$(ip_publica); host="$direccion"
     else
-        echo "vless://$uuid@$ip:$pv?encryption=none&type=tcp#$MARCA-$nombre"
+        direccion="$dominio"; host="$dominio"
+    fi
+    if [ "$tls" = "1" ] && [ "$dominio" != "-" ]; then
+        seguridad="tls"; sni="$dominio"; alpn="http/1.1"
+    else
+        seguridad="none"
+    fi
+    if [ "$proto" = "vmess" ]; then
+        local tls_json=""
+        [ "$seguridad" = "tls" ] && tls_json="tls"
+        json="{\"v\":\"2\",\"ps\":\"$MARCA-$nombre\",\"add\":\"$direccion\",\"port\":\"$puerto\",\"id\":\"$uuid\",\"aid\":\"0\",\"scy\":\"auto\",\"net\":\"ws\",\"type\":\"none\",\"host\":\"$host\",\"path\":\"/vmess\",\"tls\":\"$tls_json\",\"sni\":\"$sni\",\"alpn\":\"$alpn\"}"
+        echo "vmess://$(printf '%s' "$json" | base64 -w0)"
+    elif [ "$seguridad" = "tls" ]; then
+        echo "vless://$uuid@$direccion:$puerto?encryption=none&security=tls&type=ws&host=$host&path=%2Fvless&sni=$sni&alpn=http%2F1.1#$MARCA-$nombre"
+    else
+        echo "vless://$uuid@$direccion:$puerto?encryption=none&security=none&type=ws&host=$host&path=%2Fvless#$MARCA-$nombre"
     fi
 }
 
@@ -407,28 +524,99 @@ v2ray_guardar() { # nombre uuid vence protocolo
     echo "$1:$2:$3:$4" >> "$DBV"
 }
 
+# Instala/activa Xray + Nginx, o reconfigura puerto/dominio/TLS.
+# Idempotente: conserva usuarios y revierte si algo no valida.
 v2ray_instalar() {
-    local pv pm actual_v actual_m
-    read -r actual_v actual_m <<EOF
+    local pv pm puerto dominio tls defecto r correo
+    local respaldo_puertos="" respaldo_nginxv="" respaldo_xray=""
+    local respaldo_sitio="" habia_activo=0
+    read -r pv pm <<EOF
 $(xray_puertos)
 EOF
-    pv=$(preguntar_puerto "$actual_v")
-    echo "Puerto VMess:"
-    pm=$(preguntar_puerto "$actual_m")
-    case "$pv" in ''|*[!0-9]*) pv=8443 ;; esac
-    case "$pm" in ''|*[!0-9]*) pm=$((pv + 1)) ;; esac
-    if [ "$pv" = "$pm" ]; then
-        echo -e "${R}VLESS y VMess necesitan puertos distintos.${N}"; pausa; return
+    read -r puerto dominio tls <<EOF
+$(nginx_v2ray_conf)
+EOF
+    echo -e "${B}V2Ray/Xray detras de Nginx${N} (WebSocket, compatible X CLOUD)"
+    echo "Xray escucha solo en 127.0.0.1:$pv (VLESS) y 127.0.0.1:$pm (VMess)."
+    echo "Nginx es la puerta publica: /vless y /vmess."
+    echo
+    if [ -f "$NGINXV" ]; then
+        defecto="$puerto"
+    elif puerto_libre_o_nginx 443; then
+        defecto=443
+    else
+        echo -e "${A}El puerto 443 esta ocupado por otro servicio.${N}"
+        defecto=8443
     fi
-    instalar_paquetes curl unzip
+    echo "Puerto publico de Nginx:"
+    puerto=$(preguntar_puerto "$defecto")
+    case "$puerto" in ''|*[!0-9]*)
+        echo -e "${R}Puerto invalido.${N}"; pausa; return ;;
+    esac
+    if [ "$puerto" -lt 1 ] || [ "$puerto" -gt 65535 ] \
+       || [ "$puerto" = "$pv" ] || [ "$puerto" = "$pm" ]; then
+        echo -e "${R}Ese puerto no sirve (fuera de rango o choca con el interno).${N}"
+        pausa; return
+    fi
+    if ! puerto_libre_o_nginx "$puerto"; then
+        echo -e "${R}El puerto $puerto lo usa otro servicio; elige otro.${N}"
+        pausa; return
+    fi
+    if [ "$dominio" = "-" ]; then dominio=""; fi
+    read -rp "Dominio (vacio = sin dominio, sin TLS) [$dominio]: " r
+    [ -n "$r" ] && dominio="$r"
+    tls=0
+    if [ -n "$dominio" ]; then
+        if ! echo "$dominio" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'; then
+            echo -e "${R}Dominio invalido.${N}"; pausa; return
+        fi
+        read -rp "Certificado Let's Encrypt y TLS en Nginx? (s/n) [s]: " r
+        case "$r" in n|N) tls=0 ;; *) tls=1 ;; esac
+        if [ "$tls" = "0" ]; then
+            echo -e "${A}Con dominio pero sin TLS: enlaces security=none.${N}"
+        fi
+    else
+        dominio="-"
+        echo -e "${A}Sin dominio: Nginx sin TLS, enlaces security=none.${N}"
+    fi
+
+    instalar_paquetes curl unzip nginx
     if ! xray_instalado; then
         local tmp; tmp=$(mktemp -d)
         curl -L -o "$tmp/xray.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
         unzip -o "$tmp/xray.zip" xray -d /usr/local/bin >/dev/null; chmod +x /usr/local/bin/xray
         rm -rf "$tmp"
     fi
-    mkdir -p "$CONF"
+    if ! xray_instalado || ! nginx_instalado; then
+        echo -e "${R}No se pudo instalar Xray o Nginx.${N}"; pausa; return
+    fi
+
+    if [ "$tls" = "1" ] && [ ! -f "/etc/letsencrypt/live/$dominio/fullchain.pem" ]; then
+        instalar_paquetes certbot
+        read -rp "Correo para Let's Encrypt: " correo
+        echo "Pidiendo certificado para $dominio (el dominio debe apuntar a esta IP"
+        echo "y el puerto 80 debe estar libre para la validacion)..."
+        if ! certbot certonly --standalone --preferred-challenges http \
+                -d "$dominio" --agree-tos -m "$correo" --non-interactive; then
+            echo -e "${R}No se pudo obtener el certificado.${N}"
+            read -rp "Seguir sin TLS (security=none)? (s/n): " r
+            case "$r" in
+                s|S) tls=0 ;;
+                *) echo "Cancelado, sin cambios."; pausa; return ;;
+            esac
+        fi
+    fi
+
+    # Respaldos para revertir si la validacion falla.
+    mkdir -p "$CONF" "$(dirname "$XRAY_CONF")"
+    [ -f "$PUERTOSV" ] && respaldo_puertos=$(cat "$PUERTOSV")
+    [ -f "$NGINXV" ] && respaldo_nginxv=$(cat "$NGINXV")
+    [ -f "$XRAY_CONF" ] && respaldo_xray=$(cat "$XRAY_CONF")
+    [ -f "$NGINX_SITIO" ] && respaldo_sitio=$(cat "$NGINX_SITIO")
+    [ -e "$NGINX_ACTIVO" ] && habia_activo=1
+
     echo "$pv $pm" > "$PUERTOSV"
+    echo "$puerto $dominio $tls" > "$NGINXV"
     cat > /etc/systemd/system/xray.service <<'EOF'
 [Unit]
 Description=Xray
@@ -440,20 +628,64 @@ Restart=always
 WantedBy=multi-user.target
 EOF
     touch "$DBV"
-    # Primera instalacion sin usuarios: se crea uno VLESS para no dejarlo vacio.
+
+    if ! xray_regenerar || ! nginx_v2ray_escribir "$puerto" "$dominio" "$tls"; then
+        echo -e "${R}Validacion fallida; revirtiendo a la config anterior.${N}"
+        if [ -n "$respaldo_puertos" ]; then echo "$respaldo_puertos" > "$PUERTOSV"; else rm -f "$PUERTOSV"; fi
+        if [ -n "$respaldo_nginxv" ]; then echo "$respaldo_nginxv" > "$NGINXV"; else rm -f "$NGINXV"; fi
+        if [ -n "$respaldo_xray" ]; then printf '%s
+' "$respaldo_xray" > "$XRAY_CONF"; fi
+        if [ -n "$respaldo_sitio" ]; then
+            printf '%s
+' "$respaldo_sitio" > "$NGINX_SITIO"
+            [ "$habia_activo" = "1" ] && ln -sf "$NGINX_SITIO" "$NGINX_ACTIVO"
+        else
+            rm -f "$NGINX_SITIO" "$NGINX_ACTIVO"
+        fi
+        nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
+        pausa; return
+    fi
+
+    abrir_puerto "$puerto/tcp"
+    systemctl daemon-reload
+    systemctl enable --now xray; systemctl restart xray
+    systemctl enable --now nginx
+    if ! systemctl reload nginx; then
+        systemctl restart nginx
+    fi
+    # Primera instalacion sin usuarios: uno VLESS para no dejarlo vacio.
     if [ ! -s "$DBV" ]; then
         local uuid vence
         uuid=$(cat /proc/sys/kernel/random/uuid)
         vence=$(date -d "+30 days" +%F)
         v2ray_guardar "principal" "$uuid" "$vence" "vless"
+        xray_regenerar
         echo -e "${V}Usuario VLESS principal creado (vence $vence):${N}"
         v2ray_enlace "principal" "$uuid" "vless"
     fi
-    xray_regenerar
-    abrir_puerto "$pv/tcp"; abrir_puerto "$pm/tcp"
-    systemctl daemon-reload
-    systemctl enable --now xray; systemctl restart xray
-    echo -e "${V}Xray listo: VLESS en $pv, VMess en $pm${N}"
+    if [ "$tls" = "1" ]; then
+        echo -e "${V}Listo: Nginx :$puerto con TLS ($dominio) -> Xray interno.${N}"
+        echo "Enlaces type=ws, security=tls, path /vless y /vmess."
+    else
+        echo -e "${V}Listo: Nginx :$puerto sin TLS -> Xray interno.${N}"
+        echo -e "${A}Enlaces type=ws, security=none (sin dominio/certificado).${N}"
+    fi
+    pausa
+}
+
+# Desactiva Xray y quita solo el sitio Nginx de V2Ray (no apaga
+# Nginx si sirve otras cosas). Usuarios y config quedan guardados.
+v2ray_desactivar() {
+    systemctl disable --now xray 2>/dev/null
+    rm -f "$NGINX_ACTIVO"
+    if nginx_instalado && systemctl is-active --quiet nginx 2>/dev/null; then
+        if nginx -t >/dev/null 2>&1; then
+            systemctl reload nginx
+        else
+            echo -e "${A}nginx -t no valida sin el sitio; no se recargo Nginx.${N}"
+        fi
+    fi
+    echo -e "${A}V2Ray desactivado (usuarios y config guardados).${N}"
     pausa
 }
 
@@ -555,9 +787,9 @@ v2ray_limpiar_vencidos() {
 }
 
 proto_xray() {
-    local op r pv pm
-    if ! xray_instalado; then
-        echo -e "${A}Xray no esta instalado todavia.${N}"
+    local op r pv pm puerto dominio tls
+    if ! xray_instalado || ! nginx_instalado; then
+        echo -e "${A}Xray/Nginx no esta instalado todavia.${N}"
         read -rp "Instalarlo ahora? (s/n): " r
         if [ "$r" = "s" ] || [ "$r" = "S" ]; then v2ray_instalar; fi
     fi
@@ -566,21 +798,37 @@ proto_xray() {
         read -r pv pm <<EOF
 $(xray_puertos)
 EOF
-        printf " ${V}V2RAY/XRAY${N}  ${G}VLESS :%s · VMess :%s${N}\n\n" "$pv" "$pm"
+        read -r puerto dominio tls <<EOF
+$(nginx_v2ray_conf)
+EOF
+        printf " ${V}V2RAY/XRAY + NGINX${N}  ${G}publico :%s · /vless · /vmess (ws)${N}
+" "$puerto"
+        if [ "$tls" = "1" ] && [ "$dominio" != "-" ]; then
+            printf " ${G}Dominio %s · TLS Let's Encrypt · security=tls${N}
+" "$dominio"
+        elif [ "$dominio" != "-" ]; then
+            printf " ${A}Dominio %s sin TLS · security=none${N}
+" "$dominio"
+        else
+            printf " ${A}Sin dominio: Nginx sin TLS · security=none${N}
+"
+        fi
+        printf " ${G}Xray interno 127.0.0.1:%s VLESS · 127.0.0.1:%s VMess${N}
+
+" "$pv" "$pm"
         opciones 1 "Crear usuario"        2 "Borrar usuario"
         opciones 3 "Listar usuarios"      4 "Renovar/extender dias"
         opciones 5 "Ver enlace"           6 "Eliminar vencidos"
-        opciones 7 "Instalar/activar Xray" 8 "Desactivar Xray"
-        opciones 0 "Volver"
+        opciones 7 "Instalar/activar"     8 "Desactivar"
+        opciones 9 "Puerto/dominio/TLS"   0 "Volver"
         echo
         read -rp "► Elige una opción: " op
         case "$op" in
             1) v2ray_crear;;        2) v2ray_borrar;;
             3) v2ray_listar;;       4) v2ray_renovar;;
             5) v2ray_ver_enlace;;   6) v2ray_limpiar_vencidos;;
-            7) v2ray_instalar;;
-            8) systemctl disable --now xray 2>/dev/null
-               echo -e "${A}Xray desactivado (usuarios guardados).${N}"; pausa;;
+            7|9) v2ray_instalar;;
+            8) v2ray_desactivar;;
             0) return;;
         esac
     done
