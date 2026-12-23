@@ -79,15 +79,10 @@ fila_servicios() { # nombre unidad proceso defecto [nombre unidad proceso defect
 }
 
 estado() {
-    printf " ${V}ESTADO AHORA${N}
-"
+    printf " ${V}ESTADO AHORA${N}\n"
     fila_servicios "OpenSSH" "ssh" "sshd" "22" \
-                   "Dropbear" "dropbear" "dropbear" "444"
-    fila_servicios "Squid" "squid" "squid" "3128" \
                    "SSL/TLS" "stunnel4" "stunnel" "443"
     fila_servicios "WS Python" "vpnpack-ws" "vpnpack-wsproxy|wsproxy" "8080" \
-                   "OpenVPN" "openvpn-server@server" "openvpn" "1194"
-    fila_servicios "WireGuard" "wg-quick@wg0" "" "51820" \
                    "V2Ray/Xray" "xray" "xray|v2ray" "8443"
     fila_servicios "SlowDNS" "" "dnstt" "53" \
                    "Shadowsocks" "shadowsocks-libev" "ss-server|shadowsocks" "8388"
@@ -276,50 +271,6 @@ proto_openssh() {
     pausa
 }
 
-proto_dropbear() {
-    local op p; op=$(servicio_menu)
-    case "$op" in
-        1) p=$(preguntar_puerto 444); instalar_paquetes dropbear
-           sed -i "s/^NO_START=.*/NO_START=0/; s/^DROPBEAR_PORT=.*/DROPBEAR_PORT=$p/" /etc/default/dropbear
-           grep -q '^DROPBEAR_PORT=' /etc/default/dropbear || echo "DROPBEAR_PORT=$p" >> /etc/default/dropbear
-           abrir_puerto "$p/tcp"; systemctl enable --now dropbear ;;
-        2) systemctl disable --now dropbear ;;
-        3) p=$(preguntar_puerto 444)
-           sed -i "s/^DROPBEAR_PORT=.*/DROPBEAR_PORT=$p/" /etc/default/dropbear
-           abrir_puerto "$p/tcp"; systemctl restart dropbear ;;
-    esac
-    pausa
-}
-
-escribir_squid() { # puerto
-    [ -f /etc/squid/squid.conf.orig ] || cp /etc/squid/squid.conf /etc/squid/squid.conf.orig 2>/dev/null
-    cat > /etc/squid/squid.conf <<EOF
-http_port $1
-acl SSL_ports port 443
-acl Safe_ports port 80 443 8080 8443
-acl CONNECT method CONNECT
-http_access deny !Safe_ports
-http_access deny CONNECT !SSL_ports
-http_access allow all
-cache deny all
-forwarded_for off
-via off
-EOF
-}
-
-proto_squid() {
-    local op p; op=$(servicio_menu)
-    case "$op" in
-        1) p=$(preguntar_puerto 3128); instalar_paquetes squid
-           escribir_squid "$p"; abrir_puerto "$p/tcp"
-           systemctl enable squid; systemctl restart squid ;;
-        2) systemctl disable --now squid ;;
-        3) p=$(preguntar_puerto 3128); escribir_squid "$p"
-           abrir_puerto "$p/tcp"; systemctl restart squid ;;
-    esac
-    pausa
-}
-
 proto_stunnel() {
     local op p destino; op=$(servicio_menu)
     case "$op" in
@@ -363,93 +314,6 @@ EOF
            abrir_puerto "$p/tcp"; systemctl daemon-reload
            systemctl enable --now vpnpack-ws; systemctl restart vpnpack-ws ;;
         2) systemctl disable --now vpnpack-ws ;;
-        3) echo "Reinstala con la opcion 1 y el puerto nuevo." ;;
-    esac
-    pausa
-}
-
-proto_openvpn() {
-    local op p cliente; op=$(servicio_menu)
-    case "$op" in
-        1) p=$(preguntar_puerto 1194); instalar_paquetes openvpn easy-rsa
-           if [ ! -d /etc/openvpn/easy-rsa/pki ]; then
-               make-cadir /etc/openvpn/easy-rsa 2>/dev/null || cp -r /usr/share/easy-rsa /etc/openvpn/easy-rsa
-               (cd /etc/openvpn/easy-rsa && ./easyrsa init-pki && \
-                EASYRSA_BATCH=1 ./easyrsa build-ca nopass && \
-                EASYRSA_BATCH=1 ./easyrsa build-server-full server nopass && \
-                EASYRSA_BATCH=1 ./easyrsa build-client-full cliente nopass && \
-                ./easyrsa gen-dh)
-               cp /etc/openvpn/easy-rsa/pki/ca.crt /etc/openvpn/server/
-               cp /etc/openvpn/easy-rsa/pki/issued/server.crt /etc/openvpn/server/
-               cp /etc/openvpn/easy-rsa/pki/private/server.key /etc/openvpn/server/
-               cp /etc/openvpn/easy-rsa/pki/dh.pem /etc/openvpn/server/
-           fi
-           cat > /etc/openvpn/server/server.conf <<EOF
-port $p
-proto udp
-dev tun
-ca ca.crt
-cert server.crt
-key server.key
-dh dh.pem
-server 10.8.0.0 255.255.255.0
-push "redirect-gateway def1 bypass-dhcp"
-push "dhcp-option DNS 1.1.1.1"
-keepalive 10 120
-persist-key
-persist-tun
-EOF
-           sysctl -w net.ipv4.ip_forward=1 >/dev/null
-           abrir_puerto "$p/udp"; systemctl enable --now openvpn-server@server
-           cliente="$CONF/cliente.ovpn"
-           { echo "client"; echo "dev tun"; echo "proto udp"
-             echo "remote $(ip_publica) $p"; echo "resolv-retry infinite"; echo "nobind"
-             echo "<ca>"; cat /etc/openvpn/easy-rsa/pki/ca.crt; echo "</ca>"
-             echo "<cert>"; cat /etc/openvpn/easy-rsa/pki/issued/cliente.crt; echo "</cert>"
-             echo "<key>"; cat /etc/openvpn/easy-rsa/pki/private/cliente.key; echo "</key>"
-           } > "$cliente"
-           echo -e "${V}OpenVPN listo. Cliente en $cliente${N}" ;;
-        2) systemctl disable --now openvpn-server@server ;;
-        3) echo "Reinstala con la opcion 1 y el puerto nuevo." ;;
-    esac
-    pausa
-}
-
-proto_wireguard() {
-    local op p; op=$(servicio_menu)
-    case "$op" in
-        1) p=$(preguntar_puerto 51820); instalar_paquetes wireguard qrencode
-           umask 077; mkdir -p /etc/wireguard
-           [ -f /etc/wireguard/server.key ] || wg genkey > /etc/wireguard/server.key
-           [ -f /etc/wireguard/cliente.key ] || wg genkey > /etc/wireguard/cliente.key
-           local spub cpub
-           spub=$(wg pubkey < /etc/wireguard/server.key)
-           cpub=$(wg pubkey < /etc/wireguard/cliente.key)
-           cat > /etc/wireguard/wg0.conf <<EOF
-[Interface]
-Address = 10.9.0.1/24
-ListenPort = $p
-PrivateKey = $(cat /etc/wireguard/server.key)
-PostUp = sysctl -w net.ipv4.ip_forward=1
-[Peer]
-PublicKey = $cpub
-AllowedIPs = 10.9.0.2/32
-EOF
-           cat > "$CONF/cliente-wg.conf" <<EOF
-[Interface]
-PrivateKey = $(cat /etc/wireguard/cliente.key)
-Address = 10.9.0.2/24
-DNS = 1.1.1.1
-[Peer]
-PublicKey = $spub
-Endpoint = $(ip_publica):$p
-AllowedIPs = 0.0.0.0/0
-PersistentKeepalive = 25
-EOF
-           abrir_puerto "$p/udp"; systemctl enable --now wg-quick@wg0
-           echo -e "${V}WireGuard listo. Cliente en $CONF/cliente-wg.conf${N}"
-           qrencode -t ansiutf8 < "$CONF/cliente-wg.conf" 2>/dev/null ;;
-        2) systemctl disable --now wg-quick@wg0 ;;
         3) echo "Reinstala con la opcion 1 y el puerto nuevo." ;;
     esac
     pausa
@@ -750,16 +614,14 @@ EOF
 menu_protocolos() {
     while true; do
         encabezado; estado
-        echo " 1) OpenSSH        2) Dropbear      3) Squid"
-        echo " 4) SSL/TLS        5) WebSocket py  6) OpenVPN"
-        echo " 7) WireGuard      8) V2Ray/Xray    9) SlowDNS"
-        echo "10) Shadowsocks    0) Volver"
+        echo " 1) OpenSSH        2) SSL/TLS       3) WebSocket py"
+        echo " 4) V2Ray/Xray     5) SlowDNS       6) Shadowsocks"
+        echo " 0) Volver"
         read -rp "Opcion: " op
         case "$op" in
-            1) proto_openssh;; 2) proto_dropbear;; 3) proto_squid;;
-            4) proto_stunnel;; 5) proto_ws;; 6) proto_openvpn;;
-            7) proto_wireguard;; 8) proto_xray;; 9) proto_slowdns;;
-            10) proto_ssr;; 0) return;;
+            1) proto_openssh;; 2) proto_stunnel;; 3) proto_ws;;
+            4) proto_xray;; 5) proto_slowdns;; 6) proto_ssr;;
+            0) return;;
         esac
     done
 }
@@ -789,18 +651,6 @@ EOF
     systemctl enable --now fail2ban; systemctl restart fail2ban
     fail2ban-client status sshd 2>/dev/null
     pausa
-}
-
-herramienta_squidpass() {
-    local u p; read -rp "Usuario squid: " u; read -rsp "Contraseña: " p; echo
-    instalar_paquetes apache2-utils
-    touch "$CONF/squid.htpasswd"
-    htpasswd -b "$CONF/squid.htpasswd" "$u" "$p"
-    if ! grep -q basic_ncsa_auth /etc/squid/squid.conf 2>/dev/null; then
-        sed -i "1i auth_param basic program /usr/lib/squid/basic_ncsa_auth $CONF/squid.htpasswd\nacl autenticados proxy_auth REQUIRED\nhttp_access allow autenticados\nhttp_access deny all" /etc/squid/squid.conf
-    fi
-    systemctl restart squid
-    echo -e "${V}Squid ahora pide usuario/contraseña${N}"; pausa
 }
 
 herramienta_bot() {
@@ -842,16 +692,15 @@ menu_herramientas() {
         echo " 1) Puertos / firewall"
         echo " 2) Prueba de velocidad"
         echo " 3) Fail2ban (proteccion SSH)"
-        echo " 4) Usuario/contraseña de Squid"
-        echo " 5) Bot de Telegram"
-        echo " 6) Actualizar script"
-        echo " 7) Desinstalar panel"
+        echo " 4) Bot de Telegram"
+        echo " 5) Actualizar script"
+        echo " 6) Desinstalar panel"
         echo " 0) Volver"
         read -rp "Opcion: " op
         case "$op" in
             1) herramienta_puertos;; 2) herramienta_speed;; 3) herramienta_fail2ban;;
-            4) herramienta_squidpass;; 5) herramienta_bot;; 6) herramienta_actualizar;;
-            7) herramienta_desinstalar;; 0) return;;
+            4) herramienta_bot;; 5) herramienta_actualizar;;
+            6) herramienta_desinstalar;; 0) return;;
         esac
     done
 }
@@ -882,19 +731,16 @@ menu_principal() {
     opciones 7 "Limitador automático"
 
     seccion "PROTOCOLOS"
-    opciones 8  "OpenSSH"               9  "Dropbear"
-    opciones 10 "Squid"                 11 "SSL/TLS (stunnel)"
-    opciones 12 "WebSocket Python"      13 "OpenVPN"
-    opciones 14 "WireGuard"             15 "V2Ray/Xray"
-    opciones 16 "SlowDNS"               17 "Shadowsocks"
+    opciones 8  "OpenSSH"               9  "SSL/TLS (stunnel)"
+    opciones 10 "WebSocket Python"      11 "V2Ray/Xray"
+    opciones 12 "SlowDNS"               13 "Shadowsocks"
 
     seccion "HERRAMIENTAS"
-    opciones 18 "Puertos / firewall"    19 "Prueba de velocidad"
-    opciones 20 "Fail2ban"              21 "Usuario/clave Squid"
-    opciones 22 "Bot de Telegram"
+    opciones 14 "Puertos / firewall"    15 "Prueba de velocidad"
+    opciones 16 "Fail2ban"              17 "Bot de Telegram"
 
     seccion "SISTEMA"
-    opciones 23 "Actualizar script"     24 "Desinstalar panel"
+    opciones 18 "Actualizar script"     19 "Desinstalar panel"
     opciones 0  "Salir"
     echo
 }
@@ -907,15 +753,12 @@ while true; do
         3) modificar_usuario;;    4) listar_usuarios;;
         5) usuarios_conectados;;  6) limpiar_vencidos;;
         7) activar_limitador;;
-        8) proto_openssh;;        9) proto_dropbear;;
-        10) proto_squid;;         11) proto_stunnel;;
-        12) proto_ws;;            13) proto_openvpn;;
-        14) proto_wireguard;;     15) proto_xray;;
-        16) proto_slowdns;;       17) proto_ssr;;
-        18) herramienta_puertos;; 19) herramienta_speed;;
-        20) herramienta_fail2ban;; 21) herramienta_squidpass;;
-        22) herramienta_bot;;
-        23) herramienta_actualizar;; 24) herramienta_desinstalar;;
+        8) proto_openssh;;        9) proto_stunnel;;
+        10) proto_ws;;            11) proto_xray;;
+        12) proto_slowdns;;       13) proto_ssr;;
+        14) herramienta_puertos;; 15) herramienta_speed;;
+        16) herramienta_fail2ban;; 17) herramienta_bot;;
+        18) herramienta_actualizar;; 19) herramienta_desinstalar;;
         0) exit 0;;
     esac
 done
