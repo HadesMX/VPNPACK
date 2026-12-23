@@ -11,42 +11,129 @@ DB="$CONF/usuarios.db"
 REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"  
 VERSION="1.0"
 
-V='\033[1;32m'; R='\033[1;31m'; A='\033[1;33m'; C='\033[1;36m'; B='\033[1;37m'; N='\033[0m'
+V='\033[1;32m'; R='\033[1;31m'; A='\033[1;33m'; C='\033[1;36m'; B='\033[1;37m'; G='\033[0;90m'; N='\033[0m'
 
 [ "$(id -u)" -eq 0 ] || { echo -e "${R}Ejecuta como root: sudo $COMANDO${N}"; exit 1; }
 mkdir -p "$CONF" "$BASE"
 touch "$DB"
 
 pausa() { read -rp "Enter para seguir..." _; }
-ip_publica() { curl -4 -s --max-time 5 ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}'; }
-activo() { systemctl is-active --quiet "$1" 2>/dev/null && echo -e "${V}activo${N}" || echo -e "${R}inactivo${N}"; }
-puerto_de() { ss -tlnp 2>/dev/null | grep -i "$1" | grep -oE ':[0-9]+' | head -1 | tr -d :; }
+IP_CACHE=$(curl -4 -s --max-time 5 ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
+ip_publica() {
+    [ -n "$IP_CACHE" ] || IP_CACHE=$(hostname -I | awk '{print $1}')
+    echo "$IP_CACHE"
+}
+puerto_de() { ss -tulnp 2>/dev/null | grep -iE "$1" | grep -oE ':[0-9]+' | head -1 | tr -d :; }
 preguntar_puerto() { local d="$1" p; read -rp "Puerto [$d]: " p; echo "${p:-$d}"; }
 abrir_puerto() { command -v ufw >/dev/null && ufw allow "$1" >/dev/null 2>&1; return 0; }
 instalar_paquetes() { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"; }
 
+tiempo_activo() {
+    local seg dias horas minutos
+    seg=$(cut -d. -f1 /proc/uptime 2>/dev/null); seg="${seg:-0}"
+    dias=$((seg / 86400)); horas=$(((seg % 86400) / 3600)); minutos=$(((seg % 3600) / 60))
+    if [ "$dias" -gt 0 ]; then
+        echo "${dias}d ${horas}h ${minutos}m"
+    elif [ "$horas" -gt 0 ]; then
+        echo "${horas}h ${minutos}m"
+    else
+        echo "${minutos}m"
+    fi
+}
+
 encabezado() {
+    local espacios sistema
+    espacios=$((51 - ${#MARCA})); [ "$espacios" -lt 1 ] && espacios=1
+    sistema=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Linux}")
     clear
-    echo -e "${C}================================================${N}"
-    echo -e "   ${B}$MARCA${N}  v$VERSION"
-    echo -e "   IP: ${A}$(ip_publica)${N}   Sistema: $(. /etc/os-release; echo "$PRETTY_NAME")"
-    echo -e "   RAM: $(free -m | awk '/Mem:/{print $3"/"$2" MB"}')   Disco: $(df -h / | awk 'NR==2{print $3"/"$2}')"
-    echo -e "${C}================================================${N}"
+    printf " ${V}●${N} ${B}%s${N}%*s${V}● EN LÍNEA${N}
+" "$MARCA" "$espacios" ""
+    printf " ${G}v%s · IP %s · Uptime %s · %s${N}
+" \
+        "$VERSION" "$(ip_publica)" "$(tiempo_activo)" "$sistema"
+    printf " ${G}────────────────────────────────────────────────────────────────${N}
+"
+}
+
+# Una celda de estado: ● ON/OFF, nombre y puerto (— si no escucha).
+celda_servicio() { # nombre unidad proceso puerto_defecto
+    local nombre="$1" unidad="$2" proceso="$3" defecto="$4"
+    local puerto="" estado="OFF" color="$R" texto_puerto="—"
+    if [ "$unidad" = "wg-quick@wg0" ]; then
+        puerto=$(wg show wg0 listen-port 2>/dev/null)
+    elif [ -n "$proceso" ]; then
+        puerto=$(puerto_de "$proceso")
+    fi
+    if { [ -n "$unidad" ] && systemctl is-active --quiet "$unidad" 2>/dev/null; } || [ -n "$puerto" ]; then
+        estado="ON"; color="$V"
+        [ -n "$puerto" ] || puerto="$defecto"
+    fi
+    [ -n "$puerto" ] && [ "$estado" = "ON" ] && texto_puerto=":$puerto"
+    printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "$nombre" "$texto_puerto"
+}
+
+fila_servicios() { # nombre unidad proceso defecto [nombre unidad proceso defecto]
+    celda_servicio "$1" "$2" "$3" "$4"
+    [ $# -ge 8 ] && celda_servicio "$5" "$6" "$7" "$8"
+    echo
 }
 
 estado() {
-    echo -e "${B}--- Estado de servicios ---${N}"
-    printf " OpenSSH    %-12s puerto %s\n" "$(activo ssh)" "$(puerto_de sshd)"
-    printf " Dropbear   %-12s puerto %s\n" "$(activo dropbear)" "$(puerto_de dropbear)"
-    printf " Squid      %-12s puerto %s\n" "$(activo squid)" "$(puerto_de squid)"
-    printf " SSL/stunnel %-11s puerto %s\n" "$(activo stunnel4)" "$(puerto_de stunnel)"
-    printf " WS Python  %-12s puerto %s\n" "$(activo vpnpack-ws)" "$(puerto_de python3)"
-    printf " OpenVPN    %-12s puerto %s\n" "$(activo openvpn-server@server)" "$(puerto_de openvpn)"
-    printf " WireGuard  %-12s\n" "$(activo wg-quick@wg0)"
-    printf " Xray       %-12s puerto %s\n" "$(activo xray)" "$(puerto_de xray)"
-    printf " Fail2ban   %-12s\n" "$(activo fail2ban)"
-    echo
-    ss -tlnp 2>/dev/null | awk 'NR>1{print "  " $4 "  " $6}' | head -25
+    printf " ${V}ESTADO AHORA${N}
+"
+    fila_servicios "OpenSSH" "ssh" "sshd" "22" \
+                   "Dropbear" "dropbear" "dropbear" "444"
+    fila_servicios "Squid" "squid" "squid" "3128" \
+                   "SSL/TLS" "stunnel4" "stunnel" "443"
+    fila_servicios "WS Python" "vpnpack-ws" "vpnpack-wsproxy|wsproxy" "8080" \
+                   "OpenVPN" "openvpn-server@server" "openvpn" "1194"
+    fila_servicios "WireGuard" "wg-quick@wg0" "" "51820" \
+                   "V2Ray/Xray" "xray" "xray|v2ray" "8443"
+    fila_servicios "SlowDNS" "" "dnstt" "53" \
+                   "Shadowsocks" "shadowsocks-libev" "ss-server|shadowsocks" "8388"
+    fila_servicios "Fail2ban" "fail2ban" "fail2ban" ""
+}
+
+barra() { # porcentaje -> barra de 20 bloques █░
+    local pct="$1" llenos i salida=""
+    [ "$pct" -lt 0 ] 2>/dev/null && pct=0
+    [ "$pct" -gt 100 ] 2>/dev/null && pct=100
+    llenos=$((pct * 20 / 100))
+    for ((i = 0; i < 20; i++)); do
+        if [ "$i" -lt "$llenos" ]; then salida="${salida}█"; else salida="${salida}░"; fi
+    done
+    echo "$salida"
+}
+
+color_pct() {
+    if [ "$1" -ge 90 ]; then echo "$R";
+    elif [ "$1" -ge 70 ]; then echo "$A";
+    else echo "$V"; fi
+}
+
+fila_recurso() { # etiqueta porcentaje detalle
+    printf " %-6s ${G}%s${N} $(color_pct "$2")%3s%%${N}  ${G}%s${N}
+" \
+        "$1" "$(barra "$2")" "$2" "$3"
+}
+
+recursos() {
+    local ram_total ram_usada ram_pct disco_pct disco_detalle
+    local carga nucleos cpu_pct
+    read -r ram_total ram_usada <<< "$(free -m | awk '/Mem:/{print $2, $3}')"
+    ram_total="${ram_total:-0}"; ram_usada="${ram_usada:-0}"
+    if [ "$ram_total" -gt 0 ]; then ram_pct=$((ram_usada * 100 / ram_total)); else ram_pct=0; fi
+    disco_pct=$(df -P / | awk 'NR==2{gsub(/%/,"",$5); print $5}'); disco_pct="${disco_pct:-0}"
+    disco_detalle=$(df -h / | awk 'NR==2{print $3"/"$2}')
+    carga=$(awk '{print $1}' /proc/loadavg 2>/dev/null); carga="${carga:-0.00}"
+    nucleos=$(nproc 2>/dev/null); nucleos="${nucleos:-1}"
+    cpu_pct=$(awk -v c="$carga" -v n="$nucleos" \
+        'BEGIN{p = (n > 0 ? c * 100 / n : 0); if (p > 100) p = 100; printf "%d", p}')
+    printf " ${V}RECURSOS${N}
+"
+    fila_recurso "RAM" "$ram_pct" "${ram_usada}/${ram_total} MB"
+    fila_recurso "DISCO" "$disco_pct" "$disco_detalle"
+    fila_recurso "CPU" "$cpu_pct" "carga $carga · $nucleos núcleos"
 }
 
 # ---------------- Usuarios SSH ----------------
@@ -540,16 +627,65 @@ menu_herramientas() {
 }
 
 # ---------------- Menu principal ----------------
-while true; do
+seccion() { printf "
+ ${V}%s${N}
+" "$1"; }
+
+# Una o dos opciones por fila: numero amarillo [n] y etiqueta.
+opciones() { # n etiqueta [n etiqueta]
+    printf " ${A}%-4s${N} %-26s" "[$1]" "$2"
+    if [ $# -ge 4 ]; then
+        printf " ${A}%-4s${N} %s" "[$3]" "$4"
+    fi
+    echo
+}
+
+menu_principal() {
     encabezado
     estado
-    echo -e "${B} 1)${N} Usuarios SSH"
-    echo -e "${B} 2)${N} Protocolos"
-    echo -e "${B} 3)${N} Herramientas"
-    echo -e "${B} 0)${N} Salir"
-    read -rp "Opcion: " op
+    recursos
+
+    seccion "USUARIOS"
+    opciones 1 "Crear usuario SSH"      2 "Borrar usuario"
+    opciones 3 "Modificar usuario"      4 "Listar usuarios"
+    opciones 5 "Usuarios conectados"    6 "Eliminar vencidos"
+    opciones 7 "Limitador automático"
+
+    seccion "PROTOCOLOS"
+    opciones 8  "OpenSSH"               9  "Dropbear"
+    opciones 10 "Squid"                 11 "SSL/TLS (stunnel)"
+    opciones 12 "WebSocket Python"      13 "OpenVPN"
+    opciones 14 "WireGuard"             15 "V2Ray/Xray"
+    opciones 16 "SlowDNS"               17 "Shadowsocks"
+
+    seccion "HERRAMIENTAS"
+    opciones 18 "Puertos / firewall"    19 "Prueba de velocidad"
+    opciones 20 "Fail2ban"              21 "Usuario/clave Squid"
+    opciones 22 "Bot de Telegram"
+
+    seccion "SISTEMA"
+    opciones 23 "Actualizar script"     24 "Desinstalar panel"
+    opciones 0  "Salir"
+    echo
+}
+
+while true; do
+    menu_principal
+    read -rp "► Elige una opción: " op
     case "$op" in
-        1) menu_usuarios;; 2) menu_protocolos;; 3) menu_herramientas;;
+        1) crear_usuario;;        2) borrar_usuario;;
+        3) modificar_usuario;;    4) listar_usuarios;;
+        5) usuarios_conectados;;  6) limpiar_vencidos;;
+        7) activar_limitador;;
+        8) proto_openssh;;        9) proto_dropbear;;
+        10) proto_squid;;         11) proto_stunnel;;
+        12) proto_ws;;            13) proto_openvpn;;
+        14) proto_wireguard;;     15) proto_xray;;
+        16) proto_slowdns;;       17) proto_ssr;;
+        18) herramienta_puertos;; 19) herramienta_speed;;
+        20) herramienta_fail2ban;; 21) herramienta_squidpass;;
+        22) herramienta_bot;;
+        23) herramienta_actualizar;; 24) herramienta_desinstalar;;
         0) exit 0;;
     esac
 done
