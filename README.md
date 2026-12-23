@@ -6,11 +6,11 @@ archivo `vpnpack/vpnpack` (o con `MARCA="Mi Nombre" vpnpack`).
 
 ## Instalacion
 
-Repo: `HadesMX/vpnpack`.
+Repo: `HadesMX/VPNPACK`.
 y en `vpnpack/vpnpack` (variable `REPO_URL`) y el comando queda:
 
 ```bash
-apt-get update && apt-get install -y ca-certificates curl wget && wget https://raw.githubusercontent.com/HadesMX/vpnpack/main/install && bash install && vpnpack
+apt-get update && apt-get install -y ca-certificates curl wget && wget https://raw.githubusercontent.com/HadesMX/VPNPACK/main/install && bash install && vpnpack
 ```
 
 Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`

@@ -2,11 +2,11 @@
 # Instalador propio para Ubuntu 22.04/24.04 - codigo original.
 # Uso (cuando este en tu GitHub):
 #   apt-get update && apt-get install -y ca-certificates curl wget \
-#     && wget https://raw.githubusercontent.com/HadesMX/vpnpack/main/install \
+#     && wget https://raw.githubusercontent.com/HadesMX/VPNPACK/main/install \
 #     && bash install && vpnpack
 set -e
 MARCA="${MARCA:-VPNPACK}"
-REPO_URL="https://raw.githubusercontent.com/HadesMX/vpnpack/main"  
+REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"  
 BASE="/opt/vpnpack"
 
 [ "$(id -u)" -eq 0 ] || { echo "Ejecuta como root"; exit 1; }

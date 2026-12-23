@@ -8,7 +8,7 @@ COMANDO="vpnpack"
 BASE="/opt/vpnpack"
 CONF="/etc/vpnpack"
 DB="$CONF/usuarios.db"
-REPO_URL="https://raw.githubusercontent.com/HadesMX/vpnpack/main"  
+REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"  
 VERSION="1.0"
 
 V='\033[1;32m'; R='\033[1;31m'; A='\033[1;33m'; C='\033[1;36m'; B='\033[1;37m'; N='\033[0m'
