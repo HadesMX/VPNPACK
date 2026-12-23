@@ -81,11 +81,17 @@ fila_servicios() { # nombre unidad proceso defecto [nombre unidad proceso defect
 # V2Ray va detras de Nginx: ON solo si Xray y Nginx estan activos,
 # y el puerto que se muestra es el publico de Nginx (no el interno).
 celda_v2ray() {
-    local puerto="" estado="OFF" color="$R" texto_puerto="—"
+    local puerto="" dominio="" tls="" estado="OFF" color="$R" texto_puerto="—"
     if [ -f "$CONF/v2ray.nginx" ]; then
-        read -r puerto _ _ < "$CONF/v2ray.nginx" 2>/dev/null
+        read -r puerto dominio tls < "$CONF/v2ray.nginx" 2>/dev/null
     fi
-    case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
+    case "$puerto" in ''|*[!0-9]*)
+        if [ "$tls" = "1" ] && [ -n "$dominio" ] && [ "$dominio" != "-" ]; then
+            puerto=443
+        else
+            puerto=80
+        fi ;;
+    esac
     if systemctl is-active --quiet xray 2>/dev/null \
        && systemctl is-active --quiet nginx 2>/dev/null; then
         estado="ON"; color="$V"; texto_puerto=":$puerto"
@@ -364,9 +370,16 @@ nginx_v2ray_conf() { # imprime "puerto_publico dominio tls"
     if [ -f "$NGINXV" ]; then
         read -r puerto dominio tls < "$NGINXV" 2>/dev/null
     fi
-    case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
     [ -n "$dominio" ] || dominio="-"
     case "$tls" in 1) ;; *) tls=0 ;; esac
+    # Sin config guardada: 443 con dominio+TLS, 80 sin TLS.
+    case "$puerto" in ''|*[!0-9]*)
+        if [ "$tls" = "1" ] && [ "$dominio" != "-" ]; then
+            puerto=443
+        else
+            puerto=80
+        fi ;;
+    esac
     echo "$puerto $dominio $tls"
 }
 
@@ -380,6 +393,35 @@ puerto_libre_o_nginx() {
     [ -z "$ocupantes" ] && return 0
     echo "$ocupantes" | grep -qv nginx && return 1
     return 0
+}
+
+
+# Pregunta el puerto publico hasta que sea valido y este libre
+# (o lo escuche el propio Nginx). $1 defecto, $2/$3 internos.
+# Imprime el puerto elegido; avisos y prompt van a stderr.
+v2ray_elegir_puerto() {
+    local defecto="$1" pv="$2" pm="$3" puerto
+    while true; do
+        if ! puerto_libre_o_nginx "$defecto"; then
+            echo -e "${A}El puerto $defecto esta ocupado por otro servicio; elige otro.${N}" >&2
+        fi
+        puerto=$(preguntar_puerto "$defecto")
+        case "$puerto" in ''|*[!0-9]*)
+            echo -e "${R}Puerto invalido.${N}" >&2; continue ;;
+        esac
+        if [ "$puerto" -lt 1 ] || [ "$puerto" -gt 65535 ] \
+           || [ "$puerto" = "$pv" ] || [ "$puerto" = "$pm" ]; then
+            echo -e "${R}Ese puerto no sirve (fuera de rango o choca con el interno).${N}" >&2
+            continue
+        fi
+        if ! puerto_libre_o_nginx "$puerto"; then
+            echo -e "${A}El puerto $puerto lo usa otro servicio; elige otro.${N}" >&2
+            defecto="$puerto"
+            continue
+        fi
+        echo "$puerto"
+        return 0
+    done
 }
 
 # Escribe el sitio Nginx de V2Ray (sin recargar). $1 puerto publico
@@ -539,46 +581,38 @@ EOF
     echo -e "${B}V2Ray/Xray detras de Nginx${N} (WebSocket, compatible X CLOUD)"
     echo "Xray escucha solo en 127.0.0.1:$pv (VLESS) y 127.0.0.1:$pm (VMess)."
     echo "Nginx es la puerta publica: /vless y /vmess."
+    echo "Con dominio y TLS el puerto por defecto es 443; sin TLS, 80."
     echo
-    if [ -f "$NGINXV" ]; then
-        defecto="$puerto"
-    elif puerto_libre_o_nginx 443; then
-        defecto=443
-    else
-        echo -e "${A}El puerto 443 esta ocupado por otro servicio.${N}"
-        defecto=8443
-    fi
-    echo "Puerto publico de Nginx:"
-    puerto=$(preguntar_puerto "$defecto")
-    case "$puerto" in ''|*[!0-9]*)
-        echo -e "${R}Puerto invalido.${N}"; pausa; return ;;
-    esac
-    if [ "$puerto" -lt 1 ] || [ "$puerto" -gt 65535 ] \
-       || [ "$puerto" = "$pv" ] || [ "$puerto" = "$pm" ]; then
-        echo -e "${R}Ese puerto no sirve (fuera de rango o choca con el interno).${N}"
-        pausa; return
-    fi
-    if ! puerto_libre_o_nginx "$puerto"; then
-        echo -e "${R}El puerto $puerto lo usa otro servicio; elige otro.${N}"
-        pausa; return
-    fi
+    local puerto_guardado="$puerto" tls_guardado="$tls" habia_nginxv=0
+    [ -f "$NGINXV" ] && habia_nginxv=1
     if [ "$dominio" = "-" ]; then dominio=""; fi
-    read -rp "Dominio (vacio = sin dominio, sin TLS) [$dominio]: " r
+    read -rp "Dominio (vacio = sin dominio, sin TLS, puerto 80) [$dominio]: " r
     [ -n "$r" ] && dominio="$r"
     tls=0
     if [ -n "$dominio" ]; then
         if ! echo "$dominio" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'; then
             echo -e "${R}Dominio invalido.${N}"; pausa; return
         fi
-        read -rp "Certificado Let's Encrypt y TLS en Nginx? (s/n) [s]: " r
+        read -rp "Certificado Let's Encrypt y TLS en Nginx (puerto 443)? (s/n) [s]: " r
         case "$r" in n|N) tls=0 ;; *) tls=1 ;; esac
         if [ "$tls" = "0" ]; then
-            echo -e "${A}Con dominio pero sin TLS: enlaces security=none.${N}"
+            echo -e "${A}Con dominio pero sin TLS: puerto 80, enlaces security=none.${N}"
         fi
     else
         dominio="-"
-        echo -e "${A}Sin dominio: Nginx sin TLS, enlaces security=none.${N}"
+        echo -e "${A}Sin dominio: Nginx sin TLS en puerto 80, enlaces security=none.${N}"
     fi
+    # Defecto segun modo; si ya habia config y el modo no cambia,
+    # se conserva el puerto guardado.
+    if [ "$habia_nginxv" = "1" ] && [ "$tls" = "$tls_guardado" ]; then
+        defecto="$puerto_guardado"
+    elif [ "$tls" = "1" ]; then
+        defecto=443
+    else
+        defecto=80
+    fi
+    echo "Puerto publico de Nginx:"
+    puerto=$(v2ray_elegir_puerto "$defecto" "$pv" "$pm")
 
     instalar_paquetes curl unzip nginx
     if ! xray_instalado; then
@@ -599,9 +633,11 @@ EOF
         if ! certbot certonly --standalone --preferred-challenges http \
                 -d "$dominio" --agree-tos -m "$correo" --non-interactive; then
             echo -e "${R}No se pudo obtener el certificado.${N}"
-            read -rp "Seguir sin TLS (security=none)? (s/n): " r
+            read -rp "Seguir sin TLS (security=none, puerto 80)? (s/n): " r
             case "$r" in
-                s|S) tls=0 ;;
+                s|S) tls=0
+                     echo "Puerto publico de Nginx sin TLS:"
+                     puerto=$(v2ray_elegir_puerto 80 "$pv" "$pm") ;;
                 *) echo "Cancelado, sin cambios."; pausa; return ;;
             esac
         fi
@@ -807,11 +843,11 @@ EOF
             printf " ${G}Dominio %s · TLS Let's Encrypt · security=tls${N}
 " "$dominio"
         elif [ "$dominio" != "-" ]; then
-            printf " ${A}Dominio %s sin TLS · security=none${N}
-" "$dominio"
+            printf " ${A}Dominio %s sin TLS (puerto %s) · security=none${N}
+" "$dominio" "$puerto"
         else
-            printf " ${A}Sin dominio: Nginx sin TLS · security=none${N}
-"
+            printf " ${A}Sin dominio: Nginx sin TLS en puerto %s · security=none${N}
+" "$puerto"
         fi
         printf " ${G}Xray interno 127.0.0.1:%s VLESS · 127.0.0.1:%s VMess${N}
 
