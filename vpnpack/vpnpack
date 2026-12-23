@@ -8,6 +8,11 @@ COMANDO="vpnpack"
 BASE="/opt/vpnpack"
 CONF="/etc/vpnpack"
 DB="$CONF/usuarios.db"
+# SSL/TLS SSH detras de Nginx stream: "puerto interno destino activo"
+SSL_CONF="$CONF/ssl.nginx"
+SSL_STREAM="/etc/nginx/stream-vpnpack.conf"
+SSL_STUNNEL_CONF="/etc/stunnel/vpnpack.conf"
+V2RAY_HTTPS_INTERNO=10443
 REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"  
 VERSION="1.0"
 
@@ -99,10 +104,25 @@ celda_v2ray() {
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "V2Ray+Nginx" "$texto_puerto"
 }
 
+# SSL va detras de Nginx (stream ssl_preread, SNI libre): ON solo
+# si stunnel y Nginx estan activos; puerto = publico guardado.
+celda_ssl() {
+    local puerto="" estado="OFF" color="$R" texto_puerto="—"
+    if [ -f "$SSL_CONF" ]; then
+        read -r puerto _ _ _ < "$SSL_CONF" 2>/dev/null
+    fi
+    case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
+    if systemctl is-active --quiet stunnel4 2>/dev/null \
+       && systemctl is-active --quiet nginx 2>/dev/null; then
+        estado="ON"; color="$V"; texto_puerto=":$puerto"
+    fi
+    printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "SSL+Nginx" "$texto_puerto"
+}
+
 estado() {
     printf " ${V}ESTADO AHORA${N}\n"
-    fila_servicios "OpenSSH" "ssh" "sshd" "22" \
-                   "SSL/TLS" "stunnel4" "stunnel" "443"
+    celda_servicio "OpenSSH" "ssh" "sshd" "22"
+    celda_ssl; echo
     celda_servicio "WS Python" "vpnpack-ws" "vpnpack-wsproxy|wsproxy" "8080"
     celda_v2ray; echo
     fila_servicios "SlowDNS" "" "dnstt" "53" \
@@ -291,26 +311,337 @@ proto_openssh() {
     pausa
 }
 
-proto_stunnel() {
-    local op p destino; op=$(servicio_menu)
-    case "$op" in
-        1) p=$(preguntar_puerto 443); read -rp "Puerto SSH destino [22]: " destino; destino="${destino:-22}"
-           instalar_paquetes stunnel4 openssl
-           [ -f "$CONF/stunnel.pem" ] || openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
-               -keyout "$CONF/stunnel.pem" -out "$CONF/stunnel.pem" -subj "/CN=$(ip_publica)" 2>/dev/null
-           cat > /etc/stunnel/vpnpack.conf <<EOF
+# ---------------- SSL/TLS SSH detras de Nginx ----------------
+# Compatible con X CLOUD modo SSH-TLS: la app manda TLS con SNI
+# LIBRE (el que escriba el usuario). Nginx stream con ssl_preread
+# escucha en el puerto publico (443) SIN terminar TLS ni exigir
+# dominio/certificado para ese SNI: mira el SNI y deriva crudo a
+# stunnel interno (certificado autofirmado), que descifra y pasa
+# a OpenSSH 127.0.0.1:22. Si V2Ray+Nginx con TLS comparte el 443,
+# el SNI de su dominio va al Nginx http interno (10443) y
+# cualquier otro SNI va a stunnel: conviven en el mismo puerto.
+ssl_conf() { # imprime "puerto_publico puerto_interno destino activo"
+    local puerto="" interno="" destino="" activo=""
+    if [ -f "$SSL_CONF" ]; then
+        read -r puerto interno destino activo < "$SSL_CONF" 2>/dev/null
+    fi
+    case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
+    case "$interno" in ''|*[!0-9]*) interno=10444 ;; esac
+    case "$destino" in ''|*[!0-9]*) destino=22 ;; esac
+    case "$activo" in 1) ;; *) activo=0 ;; esac
+    echo "$puerto $interno $destino $activo"
+}
+
+ssl_activo() {
+    local puerto interno destino activo
+    read -r puerto interno destino activo <<EOF
+$(ssl_conf)
+EOF
+    [ "$activo" = "1" ]
+}
+
+ssl_puerto_publico() {
+    local puerto interno destino activo
+    read -r puerto interno destino activo <<EOF
+$(ssl_conf)
+EOF
+    echo "$puerto"
+}
+
+# Lineas de ss que escuchan en el puerto TCP dado.
+puerto_ocupantes() {
+    ss -tlnp 2>/dev/null | awk -v p=":$1" '$4 ~ p"$" {print}'
+}
+
+# Escribe el stream de Nginx segun el estado guardado (sin
+# recargar). Con SSL inactivo deja un comentario (el include en
+# nginx.conf sigue valido). El mapa separa por SNI solo si V2Ray
+# con TLS esta activo en el mismo puerto publico.
+ssl_stream_escribir() {
+    local puerto interno destino activo vp vd vt mapa="" carga=""
+    read -r puerto interno destino activo <<EOF
+$(ssl_conf)
+EOF
+    if [ "$activo" != "1" ]; then
+        [ -e "$SSL_STREAM" ] || return 0
+        printf '# %s - SSL/TLS SSH inactivo\n' "$MARCA" > "$SSL_STREAM"
+        return 0
+    fi
+    if [ -f "$NGINXV" ] && [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if [ "$vt" = "1" ] && [ "$vp" = "$puerto" ] \
+           && [ -n "$vd" ] && [ "$vd" != "-" ]; then
+            mapa="        $vd 127.0.0.1:$V2RAY_HTTPS_INTERNO;"
+        fi
+    fi
+    if ! grep -rqs 'ngx_stream' /etc/nginx/modules-enabled/ 2>/dev/null \
+       && [ -f /usr/lib/nginx/modules/ngx_stream_module.so ]; then
+        carga="load_module /usr/lib/nginx/modules/ngx_stream_module.so;"
+    fi
+    mkdir -p /etc/nginx
+    cat > "$SSL_STREAM.tmp" <<EOF
+# $MARCA - SSL/TLS SSH detras de Nginx stream (ssl_preread, SNI libre)
+$carga
+stream {
+    map \$ssl_preread_server_name \$vpnpack_ssl_backend {
+$mapa
+        default 127.0.0.1:$interno;
+    }
+    server {
+        listen $puerto;
+        proxy_pass \$vpnpack_ssl_backend;
+        ssl_preread on;
+        proxy_connect_timeout 10s;
+        proxy_timeout 3600s;
+    }
+}
+EOF
+    mv "$SSL_STREAM.tmp" "$SSL_STREAM"
+    # El bloque stream va en el contexto principal de nginx.conf,
+    # despues de cargar modulos (modules-enabled).
+    if [ -f /etc/nginx/nginx.conf ] \
+       && ! grep -q 'stream-vpnpack.conf' /etc/nginx/nginx.conf; then
+        if grep -q 'modules-enabled' /etc/nginx/nginx.conf; then
+            awk '{print} /modules-enabled/ && !hecho {
+                     print "include /etc/nginx/stream-vpnpack.conf;"; hecho=1 }' \
+                /etc/nginx/nginx.conf > /etc/nginx/nginx.conf.vpnpack-tmp \
+                && mv /etc/nginx/nginx.conf.vpnpack-tmp /etc/nginx/nginx.conf
+        else
+            sed -i '1i include /etc/nginx/stream-vpnpack.conf;' \
+                /etc/nginx/nginx.conf
+        fi
+    fi
+}
+
+# Respaldo/restauracion de los archivos que toca SSL.
+ssl_respaldo_guardar() { # directorio
+    mkdir -p "$1"
+    [ -f /etc/nginx/nginx.conf ] && cp -a /etc/nginx/nginx.conf "$1/nginx.conf"
+    [ -f "$SSL_STREAM" ] && cp -a "$SSL_STREAM" "$1/stream"
+    [ -f "$SSL_STUNNEL_CONF" ] && cp -a "$SSL_STUNNEL_CONF" "$1/stunnel"
+    [ -f "$SSL_CONF" ] && cp -a "$SSL_CONF" "$1/sslconf"
+    [ -f "$NGINX_SITIO" ] && cp -a "$NGINX_SITIO" "$1/v2sitio"
+    [ -e "$NGINX_ACTIVO" ] && touch "$1/v2activo"
+    return 0
+}
+
+ssl_respaldo_restaurar() { # directorio
+    if [ -f "$1/nginx.conf" ]; then cp -a "$1/nginx.conf" /etc/nginx/nginx.conf; fi
+    if [ -f "$1/stream" ]; then cp -a "$1/stream" "$SSL_STREAM"; else rm -f "$SSL_STREAM"; fi
+    if [ -f "$1/stunnel" ]; then cp -a "$1/stunnel" "$SSL_STUNNEL_CONF"; else rm -f "$SSL_STUNNEL_CONF"; fi
+    if [ -f "$1/sslconf" ]; then cp -a "$1/sslconf" "$SSL_CONF"; else rm -f "$SSL_CONF"; fi
+    if [ -f "$1/v2sitio" ]; then
+        cp -a "$1/v2sitio" "$NGINX_SITIO"
+        if [ -e "$1/v2activo" ]; then ln -sf "$NGINX_SITIO" "$NGINX_ACTIVO";
+        else rm -f "$NGINX_ACTIVO"; fi
+    else
+        rm -f "$NGINX_SITIO" "$NGINX_ACTIVO"
+    fi
+}
+
+# Revierte archivos y deja los servicios como estaban.
+# Usa SSL_NGINX_ESTABA / SSL_STUNNEL_ESTABA (1/0) del llamador.
+ssl_revertir() { # directorio_respaldo
+    ssl_respaldo_restaurar "$1"
+    if [ "${SSL_STUNNEL_ESTABA:-0}" = "1" ]; then
+        systemctl restart stunnel4 2>/dev/null
+    else
+        systemctl stop stunnel4 2>/dev/null
+    fi
+    if [ "${SSL_NGINX_ESTABA:-0}" = "1" ]; then
+        nginx -t >/dev/null 2>&1 && { systemctl reload nginx 2>/dev/null \
+            || systemctl restart nginx 2>/dev/null; }
+    else
+        systemctl stop nginx 2>/dev/null
+    fi
+}
+
+ssl_instalar() {
+    local p destino interno defecto ocupantes vp vd vt respaldo
+    local puerto0 interno0 destino0 activo0
+    read -r puerto0 interno0 destino0 activo0 <<EOF
+$(ssl_conf)
+EOF
+    echo -e "${B}SSL/TLS SSH detras de Nginx${N} (compatible X CLOUD, SNI libre)"
+    echo "Nginx escucha en el puerto publico y deriva por SNI sin"
+    echo "terminar TLS: en la app pon el SNI que quieras."
+    echo "Si V2Ray con TLS usa el mismo puerto, su dominio va a"
+    echo "V2Ray y cualquier otro SNI va a SSH por SSL."
+    echo
+    defecto="$puerto0"
+    while true; do
+        p=$(preguntar_puerto "$defecto")
+        case "$p" in ''|*[!0-9]*)
+            echo -e "${R}Puerto invalido.${N}"; continue ;;
+        esac
+        if [ "$p" -lt 1 ] || [ "$p" -gt 65535 ] || [ "$p" = "22" ] \
+           || [ "$p" = "$V2RAY_HTTPS_INTERNO" ]; then
+            echo -e "${R}Ese puerto no sirve.${N}"; continue
+        fi
+        # V2Ray sin TLS en ese puerto: el stream romperia su HTTP.
+        if [ -f "$NGINXV" ] && [ -e "$NGINX_ACTIVO" ]; then
+            read -r vp vd vt < "$NGINXV" 2>/dev/null
+            if [ "$vt" != "1" ] && [ "$vp" = "$p" ]; then
+                echo -e "${A}El puerto $p lo usa V2Ray sin TLS; elige otro.${N}"
+                defecto="$p"; continue
+            fi
+        fi
+        ocupantes=$(puerto_ocupantes "$p")
+        if [ -n "$ocupantes" ] \
+           && echo "$ocupantes" | grep -qvE 'nginx|stunnel'; then
+            echo -e "${A}El puerto $p lo usa otro servicio; elige otro.${N}"
+            defecto="$p"; continue
+        fi
+        break
+    done
+    read -rp "Puerto SSH destino [$destino0]: " destino
+    destino="${destino:-$destino0}"
+    case "$destino" in ''|*[!0-9]*)
+        echo -e "${R}Puerto destino invalido.${N}"; pausa; return ;;
+    esac
+
+    instalar_paquetes nginx libnginx-mod-stream stunnel4 openssl
+    if ! nginx_instalado || ! command -v stunnel4 >/dev/null 2>&1; then
+        echo -e "${R}No se pudo instalar Nginx o stunnel4.${N}"; pausa; return
+    fi
+    if ! grep -rqs 'ngx_stream' /etc/nginx/modules-enabled/ 2>/dev/null \
+       && [ ! -f /usr/lib/nginx/modules/ngx_stream_module.so ]; then
+        echo -e "${R}Falta el modulo stream de Nginx (libnginx-mod-stream).${N}"
+        pausa; return
+    fi
+
+    # Puerto interno de stunnel: el guardado si sirve, si no busca.
+    interno="$interno0"
+    ocupantes=$(puerto_ocupantes "$interno")
+    if [ "$interno" = "$p" ] || [ "$interno" = "$V2RAY_HTTPS_INTERNO" ] \
+       || { [ -n "$ocupantes" ] \
+            && echo "$ocupantes" | grep -qv 'stunnel'; }; then
+        interno=10444
+        while [ -n "$(puerto_ocupantes "$interno")" ] \
+              || [ "$interno" = "$p" ]; do
+            interno=$((interno + 1))
+        done
+    fi
+
+    mkdir -p "$CONF" /etc/stunnel /etc/nginx
+    if [ ! -f "$CONF/stunnel.pem" ]; then
+        openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+            -keyout "$CONF/stunnel.pem" -out "$CONF/stunnel.pem" \
+            -subj "/CN=$MARCA" 2>/dev/null
+    fi
+    chmod 600 "$CONF/stunnel.pem"
+
+    respaldo=$(mktemp -d)
+    ssl_respaldo_guardar "$respaldo"
+    SSL_NGINX_ESTABA=0; SSL_STUNNEL_ESTABA=0
+    systemctl is-active --quiet nginx 2>/dev/null && SSL_NGINX_ESTABA=1
+    systemctl is-active --quiet stunnel4 2>/dev/null && SSL_STUNNEL_ESTABA=1
+
+    echo "$p $interno $destino 1" > "$SSL_CONF"
+    cat > "$SSL_STUNNEL_CONF" <<EOF
 pid = /run/stunnel4/vpnpack.pid
 [ssh-ssl]
-accept = $p
+accept = 127.0.0.1:$interno
 connect = 127.0.0.1:$destino
 cert = $CONF/stunnel.pem
 EOF
-           sed -i 's/^ENABLED=.*/ENABLED=1/' /etc/default/stunnel4 2>/dev/null
-           abrir_puerto "$p/tcp"; systemctl enable --now stunnel4; systemctl restart stunnel4 ;;
-        2) systemctl disable --now stunnel4 ;;
-        3) echo "Reinstala con la opcion 1 y el puerto nuevo." ;;
-    esac
+    sed -i 's/^ENABLED=.*/ENABLED=1/' /etc/default/stunnel4 2>/dev/null
+
+    # Si V2Ray con TLS comparte puerto, su sitio pasa a escuchar
+    # solo interno; el stream separa por SNI.
+    if [ -f "$NGINXV" ] && [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if ! nginx_v2ray_escribir "$vp" "$vd" "$vt"; then
+            echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+            ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+        fi
+    fi
+    ssl_stream_escribir
+    if ! nginx -t >/dev/null 2>&1; then
+        echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+        ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    systemctl enable stunnel4 >/dev/null 2>&1
+    systemctl restart stunnel4
+    if ! systemctl is-active --quiet stunnel4 \
+       || [ -z "$(puerto_ocupantes "$interno")" ]; then
+        echo -e "${R}stunnel no arranco; revirtiendo.${N}"
+        ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    systemctl enable nginx >/dev/null 2>&1
+    if [ "$SSL_NGINX_ESTABA" = "1" ]; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx
+    else
+        systemctl start nginx
+    fi
+    if ! systemctl is-active --quiet nginx \
+       || [ -z "$(puerto_ocupantes "$p")" ]; then
+        echo -e "${R}Nginx no quedo escuchando en $p; revirtiendo.${N}"
+        ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    abrir_puerto "$p/tcp"
+    rm -rf "$respaldo"
+    echo -e "${V}Listo: Nginx :$p (ssl_preread) -> stunnel 127.0.0.1:$interno -> SSH 127.0.0.1:$destino${N}"
+    echo "En X CLOUD (SSH-TLS): servidor $(ip_publica), puerto $p,"
+    echo "SNI libre: pon el que quieras, no pide dominio."
+    if [ -f "$NGINXV" ] && [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if [ "$vt" = "1" ] && [ "$vp" = "$p" ]; then
+            echo -e "${A}Ojo: el SNI $vd va a V2Ray; usa cualquier otro para SSH.${N}"
+        fi
+    fi
     pausa
+}
+
+ssl_desactivar() {
+    local puerto interno destino activo vp vd vt respaldo
+    read -r puerto interno destino activo <<EOF
+$(ssl_conf)
+EOF
+    if [ "$activo" != "1" ] \
+       && ! systemctl is-active --quiet stunnel4 2>/dev/null; then
+        echo -e "${A}SSL/TLS ya esta desactivado.${N}"; pausa; return
+    fi
+    respaldo=$(mktemp -d)
+    ssl_respaldo_guardar "$respaldo"
+    SSL_NGINX_ESTABA=0; SSL_STUNNEL_ESTABA=0
+    systemctl is-active --quiet nginx 2>/dev/null && SSL_NGINX_ESTABA=1
+    systemctl is-active --quiet stunnel4 2>/dev/null && SSL_STUNNEL_ESTABA=1
+
+    echo "$puerto $interno $destino 0" > "$SSL_CONF"
+    ssl_stream_escribir
+    # V2Ray vuelve a escuchar directo en su puerto publico.
+    if [ -f "$NGINXV" ] && [ -e "$NGINX_ACTIVO" ] && nginx_instalado; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if ! nginx_v2ray_escribir "$vp" "$vd" "$vt"; then
+            echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+            ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+        fi
+    fi
+    if nginx_instalado && ! nginx -t >/dev/null 2>&1; then
+        echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+        ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+    systemctl disable --now stunnel4 2>/dev/null
+    if [ "$SSL_NGINX_ESTABA" = "1" ]; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx
+    fi
+    rm -rf "$respaldo"
+    echo -e "${A}SSL/TLS desactivado (certificado y config guardados).${N}"
+    pausa
+}
+
+proto_stunnel() {
+    local op
+    echo -e "${B}SSL/TLS SSH detras de Nginx${N} (SNI libre en la app)"
+    op=$(servicio_menu)
+    case "$op" in
+        1|3) ssl_instalar ;;
+        2) ssl_desactivar ;;
+    esac
 }
 
 proto_ws() {
@@ -427,13 +758,20 @@ v2ray_elegir_puerto() {
 # Escribe el sitio Nginx de V2Ray (sin recargar). $1 puerto publico
 # $2 dominio o "-"  $3 tls 0/1. Devuelve 1 si nginx -t no valida.
 nginx_v2ray_escribir() {
-    local puerto="$1" dominio="$2" tls="$3" pv pm server_name ssl=""
+    local puerto="$1" dominio="$2" tls="$3" pv pm server_name ssl="" escucha
     read -r pv pm <<EOF
 $(xray_puertos)
 EOF
     if [ "$dominio" = "-" ]; then server_name="_"; else server_name="$dominio"; fi
+    escucha="$puerto"
+    if [ "$tls" = "1" ] && ssl_activo \
+       && [ "$(ssl_puerto_publico)" = "$puerto" ]; then
+        # Comparte el puerto con SSL: Nginx stream (ssl_preread)
+        # manda el SNI de este dominio aqui adentro.
+        escucha="127.0.0.1:$V2RAY_HTTPS_INTERNO"
+    fi
     if [ "$tls" = "1" ]; then
-        ssl="    listen $puerto ssl;
+        ssl="    listen $escucha ssl;
     ssl_certificate /etc/letsencrypt/live/$dominio/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/$dominio/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;"
@@ -643,6 +981,14 @@ EOF
         fi
     fi
 
+    # Sin TLS no puede compartir puerto con SSL (stream ssl_preread
+    # espera un ClientHello TLS, no HTTP plano).
+    while [ "$tls" = "0" ] && ssl_activo \
+          && [ "$puerto" = "$(ssl_puerto_publico)" ]; do
+        echo -e "${A}El puerto $puerto lo usa SSL/TLS; V2Ray sin TLS necesita otro.${N}"
+        puerto=$(v2ray_elegir_puerto 80 "$pv" "$pm")
+    done
+
     # Respaldos para revertir si la validacion falla.
     mkdir -p "$CONF" "$(dirname "$XRAY_CONF")"
     [ -f "$PUERTOSV" ] && respaldo_puertos=$(cat "$PUERTOSV")
@@ -665,7 +1011,8 @@ WantedBy=multi-user.target
 EOF
     touch "$DBV"
 
-    if ! xray_regenerar || ! nginx_v2ray_escribir "$puerto" "$dominio" "$tls"; then
+    if ! xray_regenerar || ! nginx_v2ray_escribir "$puerto" "$dominio" "$tls" \
+       || ! ssl_stream_escribir || ! nginx -t >/dev/null 2>&1; then
         echo -e "${R}Validacion fallida; revirtiendo a la config anterior.${N}"
         if [ -n "$respaldo_puertos" ]; then echo "$respaldo_puertos" > "$PUERTOSV"; else rm -f "$PUERTOSV"; fi
         if [ -n "$respaldo_nginxv" ]; then echo "$respaldo_nginxv" > "$NGINXV"; else rm -f "$NGINXV"; fi
@@ -678,6 +1025,7 @@ EOF
         else
             rm -f "$NGINX_SITIO" "$NGINX_ACTIVO"
         fi
+        ssl_stream_escribir
         nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
         pausa; return
     fi
@@ -702,6 +1050,10 @@ EOF
     if [ "$tls" = "1" ]; then
         echo -e "${V}Listo: Nginx :$puerto con TLS ($dominio) -> Xray interno.${N}"
         echo "Enlaces type=ws, security=tls, path /vless y /vmess."
+        if ssl_activo && [ "$(ssl_puerto_publico)" = "$puerto" ]; then
+            echo "Comparte el puerto con SSL/TLS: el SNI $dominio va a"
+            echo "V2Ray y cualquier otro SNI va a SSH por SSL."
+        fi
     else
         echo -e "${V}Listo: Nginx :$puerto sin TLS -> Xray interno.${N}"
         echo -e "${A}Enlaces type=ws, security=none (sin dominio/certificado).${N}"
@@ -714,6 +1066,7 @@ EOF
 v2ray_desactivar() {
     systemctl disable --now xray 2>/dev/null
     rm -f "$NGINX_ACTIVO"
+    ssl_stream_escribir
     if nginx_instalado && systemctl is-active --quiet nginx 2>/dev/null; then
         if nginx -t >/dev/null 2>&1; then
             systemctl reload nginx
@@ -881,7 +1234,7 @@ proto_slowdns() {
 menu_protocolos() {
     while true; do
         encabezado; estado
-        echo " 1) OpenSSH        2) SSL/TLS       3) WebSocket py"
+        echo " 1) OpenSSH        2) SSL+Nginx     3) WebSocket py"
         echo " 4) V2Ray/Xray     5) SlowDNS"
         echo " 0) Volver"
         read -rp "Opcion: " op
@@ -1104,7 +1457,7 @@ menu_principal() {
     opciones 7 "Limitador automático"
 
     seccion "PROTOCOLOS"
-    opciones 8  "OpenSSH"               9  "SSL/TLS (stunnel)"
+    opciones 8  "OpenSSH"               9  "SSL/TLS+Nginx"
     opciones 10 "WebSocket Python"      11 "V2Ray/Xray"
     opciones 12 "SlowDNS"
 
