@@ -455,25 +455,118 @@ EOF
     pausa
 }
 
-proto_xray() {
-    local op p uuid; op=$(servicio_menu)
-    case "$op" in
-        1) p=$(preguntar_puerto 8443)
-           instalar_paquetes curl unzip
-           if ! command -v xray >/dev/null; then
-               local tmp; tmp=$(mktemp -d)
-               curl -L -o "$tmp/xray.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
-               unzip -o "$tmp/xray.zip" xray -d /usr/local/bin >/dev/null; chmod +x /usr/local/bin/xray
-               rm -rf "$tmp"
-           fi
-           uuid=$(cat /proc/sys/kernel/random/uuid)
-           mkdir -p /usr/local/etc/xray
-           cat > /usr/local/etc/xray/config.json <<EOF
-{"inbounds":[{"port":$p,"protocol":"vless","settings":{"clients":[{"id":"$uuid"}],"decryption":"none"},
-"streamSettings":{"network":"tcp","security":"none"}}],
+# ---------------- V2Ray/Xray: usuarios VMess y VLESS ----------------
+# Registro: /etc/vpnpack/v2ray.db  ->  nombre:uuid:vence:protocolo
+# (registros viejos de 3 campos se leen como vless)
+DBV="$CONF/v2ray.db"
+PUERTOSV="$CONF/v2ray.puertos"
+XRAY_CONF="/usr/local/etc/xray/config.json"
+
+xray_puertos() { # imprime "puerto_vless puerto_vmess"
+    local pv="" pm=""
+    if [ -f "$PUERTOSV" ]; then
+        read -r pv pm < "$PUERTOSV" 2>/dev/null
+    fi
+    case "$pv" in ''|*[!0-9]*) pv=8443 ;; esac
+    case "$pm" in ''|*[!0-9]*) pm=$((pv + 1)) ;; esac
+    echo "$pv $pm"
+}
+
+xray_instalado() { command -v xray >/dev/null 2>&1; }
+
+# Regenera config.json con los clientes vigentes de ambos protocolos.
+# Solo reinicia Xray si esta instalado y activo.
+xray_regenerar() {
+    local pv pm hoy clientes_vless="" clientes_vmess="" sep_v="" sep_m=""
+    local nombre uuid vence proto inbounds=""
+    read -r pv pm <<EOF
+$(xray_puertos)
+EOF
+    hoy=$(date +%F)
+    mkdir -p "$CONF" "$(dirname "$XRAY_CONF")"
+    touch "$DBV"
+    while IFS=: read -r nombre uuid vence proto; do
+        [ -n "$nombre" ] && [ -n "$uuid" ] || continue
+        [ "$vence" \> "$hoy" ] || [ "$vence" = "$hoy" ] || continue
+        proto=$(echo "${proto:-vless}" | tr 'A-Z' 'a-z')
+        if [ "$proto" = "vmess" ]; then
+            clientes_vmess="${clientes_vmess}${sep_m}{\"id\":\"$uuid\",\"alterId\":0,\"email\":\"$nombre\"}"
+            sep_m=","
+        else
+            clientes_vless="${clientes_vless}${sep_v}{\"id\":\"$uuid\",\"email\":\"$nombre\"}"
+            sep_v=","
+        fi
+    done < "$DBV"
+    if [ -n "$clientes_vless" ]; then
+        inbounds="{\"tag\":\"vless-in\",\"port\":$pv,\"protocol\":\"vless\",\"settings\":{\"clients\":[$clientes_vless],\"decryption\":\"none\"},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"none\"}}"
+    fi
+    if [ -n "$clientes_vmess" ]; then
+        [ -n "$inbounds" ] && inbounds="${inbounds},"
+        inbounds="${inbounds}{\"tag\":\"vmess-in\",\"port\":$pm,\"protocol\":\"vmess\",\"settings\":{\"clients\":[$clientes_vmess]},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"none\"}}"
+    fi
+    # Sin clientes vigentes: inbound VLESS vacio para que Xray arranque igual.
+    if [ -z "$inbounds" ]; then
+        inbounds="{\"tag\":\"vless-in\",\"port\":$pv,\"protocol\":\"vless\",\"settings\":{\"clients\":[],\"decryption\":\"none\"},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"none\"}}"
+    fi
+    cat > "$XRAY_CONF.tmp" <<EOF
+{"log":{"loglevel":"warning"},
+"inbounds":[$inbounds],
 "outbounds":[{"protocol":"freedom"}]}
 EOF
-           cat > /etc/systemd/system/xray.service <<'EOF'
+    mv "$XRAY_CONF.tmp" "$XRAY_CONF"
+    if xray_instalado && systemctl is-active --quiet xray 2>/dev/null; then
+        systemctl restart xray
+    fi
+}
+
+v2ray_enlace() { # nombre uuid protocolo
+    local nombre="$1" uuid="$2" proto="$3" pv pm ip json
+    read -r pv pm <<EOF
+$(xray_puertos)
+EOF
+    ip=$(ip_publica)
+    if [ "$proto" = "vmess" ]; then
+        json="{\"v\":\"2\",\"ps\":\"$MARCA-$nombre\",\"add\":\"$ip\",\"port\":\"$pm\",\"id\":\"$uuid\",\"aid\":\"0\",\"scy\":\"auto\",\"net\":\"tcp\",\"type\":\"none\",\"host\":\"\",\"path\":\"\",\"tls\":\"\"}"
+        echo "vmess://$(printf '%s' "$json" | base64 -w0)"
+    else
+        echo "vless://$uuid@$ip:$pv?encryption=none&type=tcp#$MARCA-$nombre"
+    fi
+}
+
+v2ray_buscar() { # nombre -> linea del registro o vacio
+    touch "$DBV"
+    grep "^$1:" "$DBV" 2>/dev/null | head -1
+}
+
+v2ray_guardar() { # nombre uuid vence protocolo
+    touch "$DBV"
+    grep -v "^$1:" "$DBV" > "$DBV.tmp" 2>/dev/null; mv "$DBV.tmp" "$DBV"
+    echo "$1:$2:$3:$4" >> "$DBV"
+}
+
+v2ray_instalar() {
+    local pv pm actual_v actual_m
+    read -r actual_v actual_m <<EOF
+$(xray_puertos)
+EOF
+    pv=$(preguntar_puerto "$actual_v")
+    echo "Puerto VMess:"
+    pm=$(preguntar_puerto "$actual_m")
+    case "$pv" in ''|*[!0-9]*) pv=8443 ;; esac
+    case "$pm" in ''|*[!0-9]*) pm=$((pv + 1)) ;; esac
+    if [ "$pv" = "$pm" ]; then
+        echo -e "${R}VLESS y VMess necesitan puertos distintos.${N}"; pausa; return
+    fi
+    instalar_paquetes curl unzip
+    if ! xray_instalado; then
+        local tmp; tmp=$(mktemp -d)
+        curl -L -o "$tmp/xray.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+        unzip -o "$tmp/xray.zip" xray -d /usr/local/bin >/dev/null; chmod +x /usr/local/bin/xray
+        rm -rf "$tmp"
+    fi
+    mkdir -p "$CONF"
+    echo "$pv $pm" > "$PUERTOSV"
+    cat > /etc/systemd/system/xray.service <<'EOF'
 [Unit]
 Description=Xray
 After=network.target
@@ -483,14 +576,151 @@ Restart=always
 [Install]
 WantedBy=multi-user.target
 EOF
-           abrir_puerto "$p/tcp"; systemctl daemon-reload
-           systemctl enable --now xray; systemctl restart xray
-           echo -e "${V}Xray VLESS listo${N}"
-           echo "vless://$uuid@$(ip_publica):$p?encryption=none&type=tcp#$MARCA" ;;
-        2) systemctl disable --now xray ;;
-        3) echo "Reinstala con la opcion 1 y el puerto nuevo." ;;
-    esac
+    touch "$DBV"
+    # Primera instalacion sin usuarios: se crea uno VLESS para no dejarlo vacio.
+    if [ ! -s "$DBV" ]; then
+        local uuid vence
+        uuid=$(cat /proc/sys/kernel/random/uuid)
+        vence=$(date -d "+30 days" +%F)
+        v2ray_guardar "principal" "$uuid" "$vence" "vless"
+        echo -e "${V}Usuario VLESS principal creado (vence $vence):${N}"
+        v2ray_enlace "principal" "$uuid" "vless"
+    fi
+    xray_regenerar
+    abrir_puerto "$pv/tcp"; abrir_puerto "$pm/tcp"
+    systemctl daemon-reload
+    systemctl enable --now xray; systemctl restart xray
+    echo -e "${V}Xray listo: VLESS en $pv, VMess en $pm${N}"
     pausa
+}
+
+v2ray_crear() {
+    local nombre dias proto op uuid vence
+    read -rp "Nombre del usuario: " nombre
+    if ! echo "$nombre" | grep -qE '^[A-Za-z0-9_.-]+$'; then
+        echo -e "${R}Nombre invalido (letras, numeros, _ . -).${N}"; pausa; return
+    fi
+    if [ -n "$(v2ray_buscar "$nombre")" ]; then
+        echo -e "${R}Ya existe ese usuario.${N}"; pausa; return
+    fi
+    echo "Protocolo: 1) VMess  2) VLESS"
+    read -rp "Opcion [2]: " op
+    if [ "$op" = "1" ]; then proto="vmess"; else proto="vless"; fi
+    read -rp "Dias de vigencia [30]: " dias; dias="${dias:-30}"
+    case "$dias" in ''|*[!0-9]*|0) echo -e "${R}Dias invalidos.${N}"; pausa; return ;; esac
+    uuid=$(cat /proc/sys/kernel/random/uuid)
+    vence=$(date -d "+$dias days" +%F)
+    v2ray_guardar "$nombre" "$uuid" "$vence" "$proto"
+    xray_regenerar
+    echo -e "${V}Creado:${N} $nombre  protocolo $proto  vence $vence"
+    echo "Enlace:"
+    v2ray_enlace "$nombre" "$uuid" "$proto"
+    pausa
+}
+
+v2ray_borrar() {
+    local nombre
+    read -rp "Usuario a borrar: " nombre
+    if [ -z "$(v2ray_buscar "$nombre")" ]; then
+        echo -e "${R}No existe.${N}"; pausa; return
+    fi
+    grep -v "^$nombre:" "$DBV" > "$DBV.tmp" 2>/dev/null; mv "$DBV.tmp" "$DBV"
+    xray_regenerar
+    echo -e "${V}Borrado $nombre${N}"; pausa
+}
+
+v2ray_listar() {
+    local nombre uuid vence proto hoy estado
+    hoy=$(date +%F); touch "$DBV"
+    printf "${B}%-16s %-7s %-12s %-10s %s${N}\n" "Usuario" "Proto" "Vence" "UUID" "Estado"
+    while IFS=: read -r nombre uuid vence proto; do
+        [ -n "$nombre" ] || continue
+        proto="${proto:-vless}"
+        if [ "$vence" \> "$hoy" ] || [ "$vence" = "$hoy" ]; then estado="vigente"; else estado="vencido"; fi
+        printf "%-16s %-7s %-12s %-10s %s\n" "$nombre" "$proto" "$vence" "$(echo "$uuid" | cut -c1-8)" "$estado"
+    done < "$DBV"
+    pausa
+}
+
+v2ray_renovar() {
+    local nombre dias linea uuid vence proto base hoy nuevo
+    read -rp "Usuario: " nombre
+    linea=$(v2ray_buscar "$nombre")
+    if [ -z "$linea" ]; then echo -e "${R}No existe.${N}"; pausa; return; fi
+    uuid=$(echo "$linea" | cut -d: -f2)
+    vence=$(echo "$linea" | cut -d: -f3)
+    proto=$(echo "$linea" | cut -d: -f4); proto="${proto:-vless}"
+    read -rp "Dias a extender [30]: " dias; dias="${dias:-30}"
+    case "$dias" in ''|*[!0-9]*|0) echo -e "${R}Dias invalidos.${N}"; pausa; return ;; esac
+    hoy=$(date +%F)
+    if [ "$vence" \> "$hoy" ]; then base="$vence"; else base="$hoy"; fi
+    nuevo=$(date -d "$base +$dias days" +%F)
+    v2ray_guardar "$nombre" "$uuid" "$nuevo" "$proto"
+    xray_regenerar
+    echo -e "${V}Renovado:${N} $nombre ($proto) vence $nuevo"
+    pausa
+}
+
+v2ray_ver_enlace() {
+    local nombre linea uuid vence proto
+    read -rp "Usuario: " nombre
+    linea=$(v2ray_buscar "$nombre")
+    if [ -z "$linea" ]; then echo -e "${R}No existe.${N}"; pausa; return; fi
+    uuid=$(echo "$linea" | cut -d: -f2)
+    vence=$(echo "$linea" | cut -d: -f3)
+    proto=$(echo "$linea" | cut -d: -f4); proto="${proto:-vless}"
+    echo "$nombre  protocolo $proto  vence $vence"
+    v2ray_enlace "$nombre" "$uuid" "$proto"
+    pausa
+}
+
+v2ray_limpiar_vencidos() {
+    local nombre uuid vence proto hoy n=0
+    hoy=$(date +%F); touch "$DBV"
+    : > "$DBV.tmp"
+    while IFS=: read -r nombre uuid vence proto; do
+        [ -n "$nombre" ] || continue
+        if [ "$vence" \> "$hoy" ] || [ "$vence" = "$hoy" ]; then
+            echo "$nombre:$uuid:$vence:${proto:-vless}" >> "$DBV.tmp"
+        else
+            echo "Eliminado vencido: $nombre"; n=$((n + 1))
+        fi
+    done < "$DBV"
+    mv "$DBV.tmp" "$DBV"
+    xray_regenerar
+    echo -e "${V}Listo, $n vencido(s) eliminado(s).${N}"; pausa
+}
+
+proto_xray() {
+    local op r pv pm
+    if ! xray_instalado; then
+        echo -e "${A}Xray no esta instalado todavia.${N}"
+        read -rp "Instalarlo ahora? (s/n): " r
+        if [ "$r" = "s" ] || [ "$r" = "S" ]; then v2ray_instalar; fi
+    fi
+    while true; do
+        encabezado
+        read -r pv pm <<EOF
+$(xray_puertos)
+EOF
+        printf " ${V}V2RAY/XRAY${N}  ${G}VLESS :%s · VMess :%s${N}\n\n" "$pv" "$pm"
+        opciones 1 "Crear usuario"        2 "Borrar usuario"
+        opciones 3 "Listar usuarios"      4 "Renovar/extender dias"
+        opciones 5 "Ver enlace"           6 "Eliminar vencidos"
+        opciones 7 "Instalar/activar Xray" 8 "Desactivar Xray"
+        opciones 0 "Volver"
+        echo
+        read -rp "► Elige una opción: " op
+        case "$op" in
+            1) v2ray_crear;;        2) v2ray_borrar;;
+            3) v2ray_listar;;       4) v2ray_renovar;;
+            5) v2ray_ver_enlace;;   6) v2ray_limpiar_vencidos;;
+            7) v2ray_instalar;;
+            8) systemctl disable --now xray 2>/dev/null
+               echo -e "${A}Xray desactivado (usuarios guardados).${N}"; pausa;;
+            0) return;;
+        esac
+    done
 }
 
 proto_slowdns() {
