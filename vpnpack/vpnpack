@@ -664,6 +664,110 @@ herramienta_bot() {
     echo -e "${V}Mensaje de prueba enviado${N}"; pausa
 }
 
+# Banner SSH: mensaje que sshd muestra antes de pedir la contraseña.
+BANNER_TXT="$CONF/banner.txt"
+BANNER_CONF="/etc/ssh/sshd_config.d/vpnpack.conf"
+
+banner_recargar_ssh() {
+    # Valida la config completa antes de recargar; si no valida, no toca ssh.
+    if ! sshd -t 2>/tmp/vpnpack-sshd-t.log; then
+        echo -e "${R}sshd -t no validó; no se recargó SSH:${N}"
+        cat /tmp/vpnpack-sshd-t.log
+        return 1
+    fi
+    if systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || service ssh reload 2>/dev/null; then
+        echo -e "${V}SSH recargado.${N}"
+        return 0
+    fi
+    echo -e "${A}Config válida, pero no pude recargar SSH; recarga manual: systemctl reload ssh${N}"
+    return 1
+}
+
+banner_crear() {
+    local linea tmp
+    echo -e "${B}Escribe el banner línea por línea.${N}"
+    echo "Termina con una línea vacía (Enter solo). Primera línea vacía cancela."
+    tmp=$(mktemp)
+    while IFS= read -rp "> " linea; do
+        [ -z "$linea" ] && break
+        printf '%s\n' "$linea" >> "$tmp"
+    done
+    if [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        echo -e "${A}Cancelado, banner sin cambios.${N}"
+        pausa; return
+    fi
+    mkdir -p "$CONF" /etc/ssh/sshd_config.d
+    # Respaldo para revertir si sshd -t rechaza la config.
+    [ -f "$BANNER_TXT" ] && cp -a "$BANNER_TXT" "$BANNER_TXT.bak"
+    [ -f "$BANNER_CONF" ] && cp -a "$BANNER_CONF" "$BANNER_CONF.bak"
+    install -m 644 "$tmp" "$BANNER_TXT"; rm -f "$tmp"
+    printf '# Banner SSH de %s (no editar a mano: usa el panel)\nBanner %s\n' "$MARCA" "$BANNER_TXT" > "$BANNER_CONF"
+    chmod 644 "$BANNER_CONF"
+    if banner_recargar_ssh; then
+        rm -f "$BANNER_TXT.bak" "$BANNER_CONF.bak"
+        echo -e "${V}Banner guardado en $BANNER_TXT y activado.${N}"
+    else
+        # Revertir a como estaba.
+        if [ -f "$BANNER_TXT.bak" ]; then mv "$BANNER_TXT.bak" "$BANNER_TXT"; else rm -f "$BANNER_TXT"; fi
+        if [ -f "$BANNER_CONF.bak" ]; then mv "$BANNER_CONF.bak" "$BANNER_CONF"; else rm -f "$BANNER_CONF"; fi
+        echo -e "${R}Se revirtió el cambio; el banner anterior quedó como estaba.${N}"
+    fi
+    pausa
+}
+
+banner_ver() {
+    if [ -f "$BANNER_TXT" ]; then
+        echo -e "${B}--- Banner actual ($BANNER_TXT) ---${N}"
+        cat "$BANNER_TXT"
+        echo -e "${B}--- fin ---${N}"
+        if [ -f "$BANNER_CONF" ] && grep -q "^Banner $BANNER_TXT" "$BANNER_CONF"; then
+            echo -e "${V}Activado en sshd ($BANNER_CONF).${N}"
+        else
+            echo -e "${A}Archivo existe pero NO está activado en sshd.${N}"
+        fi
+    else
+        echo -e "${A}No hay banner creado.${N}"
+    fi
+    pausa
+}
+
+banner_quitar() {
+    if [ ! -f "$BANNER_TXT" ] && [ ! -f "$BANNER_CONF" ]; then
+        echo -e "${A}No hay banner que quitar.${N}"; pausa; return
+    fi
+    local r; read -rp "Quitar el banner SSH? (s/n): " r
+    [ "$r" = "s" ] || return
+    [ -f "$BANNER_TXT" ] && cp -a "$BANNER_TXT" "$BANNER_TXT.bak"
+    [ -f "$BANNER_CONF" ] && cp -a "$BANNER_CONF" "$BANNER_CONF.bak"
+    rm -f "$BANNER_CONF" "$BANNER_TXT"
+    if banner_recargar_ssh; then
+        rm -f "$BANNER_TXT.bak" "$BANNER_CONF.bak"
+        echo -e "${V}Banner eliminado.${N}"
+    else
+        [ -f "$BANNER_TXT.bak" ] && mv "$BANNER_TXT.bak" "$BANNER_TXT"
+        [ -f "$BANNER_CONF.bak" ] && mv "$BANNER_CONF.bak" "$BANNER_CONF"
+        echo -e "${R}Se revirtió; el banner sigue como estaba.${N}"
+    fi
+    pausa
+}
+
+herramienta_banner() {
+    while true; do
+        encabezado
+        echo -e "${B}Banner SSH${N} (mensaje al conectar, antes de la contraseña)"
+        echo " 1) Crear / editar banner"
+        echo " 2) Ver banner actual"
+        echo " 3) Quitar banner"
+        echo " 0) Volver"
+        read -rp "Opcion: " op
+        case "$op" in
+            1) banner_crear;; 2) banner_ver;; 3) banner_quitar;;
+            0) return;;
+        esac
+    done
+}
+
 herramienta_actualizar() {
     echo "Descargando actualizacion desde $REPO_URL"
     if curl -fsSL "$REPO_URL/vpnpack/vpnpack" -o /tmp/vpnpack.nuevo; then
@@ -693,14 +797,16 @@ menu_herramientas() {
         echo " 2) Prueba de velocidad"
         echo " 3) Fail2ban (proteccion SSH)"
         echo " 4) Bot de Telegram"
-        echo " 5) Actualizar script"
-        echo " 6) Desinstalar panel"
+        echo " 5) Banner SSH"
+        echo " 6) Actualizar script"
+        echo " 7) Desinstalar panel"
         echo " 0) Volver"
         read -rp "Opcion: " op
         case "$op" in
             1) herramienta_puertos;; 2) herramienta_speed;; 3) herramienta_fail2ban;;
-            4) herramienta_bot;; 5) herramienta_actualizar;;
-            6) herramienta_desinstalar;; 0) return;;
+            4) herramienta_bot;; 5) herramienta_banner;;
+            6) herramienta_actualizar;; 7) herramienta_desinstalar;;
+            0) return;;
         esac
     done
 }
@@ -738,9 +844,10 @@ menu_principal() {
     seccion "HERRAMIENTAS"
     opciones 14 "Puertos / firewall"    15 "Prueba de velocidad"
     opciones 16 "Fail2ban"              17 "Bot de Telegram"
+    opciones 18 "Banner SSH"
 
     seccion "SISTEMA"
-    opciones 18 "Actualizar script"     19 "Desinstalar panel"
+    opciones 19 "Actualizar script"     20 "Desinstalar panel"
     opciones 0  "Salir"
     echo
 }
@@ -758,7 +865,8 @@ while true; do
         12) proto_slowdns;;       13) proto_ssr;;
         14) herramienta_puertos;; 15) herramienta_speed;;
         16) herramienta_fail2ban;; 17) herramienta_bot;;
-        18) herramienta_actualizar;; 19) herramienta_desinstalar;;
+        18) herramienta_banner;;
+        19) herramienta_actualizar;; 20) herramienta_desinstalar;;
         0) exit 0;;
     esac
 done
