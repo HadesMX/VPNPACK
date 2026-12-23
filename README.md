@@ -23,7 +23,8 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   eliminar vencidos y limitador automatico con systemd timer
   (cierra sesiones que pasen el limite y bloquea vencidos).
 - **Protocolos** (instalar/activar/desactivar/cambiar puerto, systemd):
-  OpenSSH, SSL/TLS (stunnel), WebSocket Python, V2Ray/Xray (VMess y VLESS,
+  OpenSSH, SSL/TLS+Nginx (SNI libre), WebSocket (detras de Nginx por ruta
+  propia con token secreto, compatible X CLOUD), V2Ray/Xray (VMess y VLESS,
   entrega el enlace) y SlowDNS (pendiente de dominio con registro NS).
 - **Herramientas**: puertos/firewall, prueba de velocidad, fail2ban,
   script desde el repo y desinstalar el panel (no borra protocolos
@@ -33,7 +34,8 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
 
 - `install` — instalador.
 - `vpnpack/vpnpack` — menu principal.
-- `vpnpack/wsproxy.py` — proxy WebSocket propio (python3).
+- `vpnpack/wsproxy.py` — proxy del protocolo WebSocket (solo 127.0.0.1,
+  token en `/etc/vpnpack/ws.token`, limites por IP y global).
 - `vpnpack/limitar.sh` — limitador de conexiones/vencimientos.
 - Datos en el VPS: `/etc/vpnpack/` (usuarios.db, certificados, clientes).
 

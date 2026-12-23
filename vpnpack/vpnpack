@@ -13,6 +13,11 @@ SSL_CONF="$CONF/ssl.nginx"
 SSL_STREAM="/etc/nginx/stream-vpnpack.conf"
 SSL_STUNNEL_CONF="/etc/stunnel/vpnpack.conf"
 V2RAY_HTTPS_INTERNO=10443
+# WebSocket SSH detras de Nginx: ruta propia + token secreto.
+WS_CONF="$CONF/ws.nginx"
+WS_TOKEN="$CONF/ws.token"
+WS_SITIO="/etc/nginx/sites-available/vpnpack-ws"
+WS_ACTIVO_SITIO="/etc/nginx/sites-enabled/vpnpack-ws"
 REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"  
 VERSION="1.0"
 
@@ -119,11 +124,24 @@ celda_ssl() {
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "SSL+Nginx" "$texto_puerto"
 }
 
+# WebSocket va detras de Nginx: ON si el proxy y Nginx estan
+# activos; puerto = el publico por donde entra la ruta.
+celda_ws() {
+    local puerto="" estado="OFF" color="$R" texto_puerto="—"
+    puerto=$(ws_puerto_publico 2>/dev/null)
+    case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
+    if systemctl is-active --quiet vpnpack-ws 2>/dev/null \
+       && systemctl is-active --quiet nginx 2>/dev/null; then
+        estado="ON"; color="$V"; texto_puerto=":$puerto"
+    fi
+    printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "WebSocket" "$texto_puerto"
+}
+
 estado() {
     printf " ${V}ESTADO AHORA${N}\n"
     celda_servicio "OpenSSH" "ssh" "sshd" "22"
     celda_ssl; echo
-    celda_servicio "WS Python" "vpnpack-ws" "vpnpack-wsproxy|wsproxy" "8080"
+    celda_ws
     celda_v2ray; echo
     fila_servicios "SlowDNS" "" "dnstt" "53" \
                    "Fail2ban" "fail2ban" "fail2ban" ""
@@ -422,6 +440,8 @@ ssl_respaldo_guardar() { # directorio
     [ -f "$SSL_CONF" ] && cp -a "$SSL_CONF" "$1/sslconf"
     [ -f "$NGINX_SITIO" ] && cp -a "$NGINX_SITIO" "$1/v2sitio"
     [ -e "$NGINX_ACTIVO" ] && touch "$1/v2activo"
+    [ -f "$WS_SITIO" ] && cp -a "$WS_SITIO" "$1/wssitio"
+    [ -e "$WS_ACTIVO_SITIO" ] && touch "$1/wsactivo"
     return 0
 }
 
@@ -436,6 +456,13 @@ ssl_respaldo_restaurar() { # directorio
         else rm -f "$NGINX_ACTIVO"; fi
     else
         rm -f "$NGINX_SITIO" "$NGINX_ACTIVO"
+    fi
+    if [ -f "$1/wssitio" ]; then
+        cp -a "$1/wssitio" "$WS_SITIO"
+        if [ -e "$1/wsactivo" ]; then ln -sf "$WS_SITIO" "$WS_ACTIVO_SITIO";
+        else rm -f "$WS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO"
     fi
 }
 
@@ -557,6 +584,9 @@ EOF
         fi
     fi
     ssl_stream_escribir
+    # Si WebSocket tenia sitio propio en este puerto, se retira:
+    # con SSL activo el 443 es del stream (SNI libre).
+    ws_sitio_propio_escribir
     if ! nginx -t >/dev/null 2>&1; then
         echo -e "${R}nginx -t no valida; revirtiendo.${N}"
         ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
@@ -613,6 +643,7 @@ EOF
 
     echo "$puerto $interno $destino 0" > "$SSL_CONF"
     ssl_stream_escribir
+    ws_sitio_propio_escribir
     # V2Ray vuelve a escuchar directo en su puerto publico.
     if [ -f "$NGINXV" ] && [ -e "$NGINX_ACTIVO" ] && nginx_instalado; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
@@ -644,30 +675,513 @@ proto_stunnel() {
     esac
 }
 
-proto_ws() {
-    local op p destino modo; op=$(servicio_menu)
-    case "$op" in
-        1) p=$(preguntar_puerto 8080); read -rp "Puerto SSH destino [22]: " destino; destino="${destino:-22}"
-           echo "Modo: 1) GET (WebSocket)  2) Directo"; read -rp "Opcion [1]: " modo
-           [ "$modo" = "2" ] && modo="direct" || modo="get"
-           instalar_paquetes python3
-           cp "$BASE/wsproxy.py" /usr/local/bin/vpnpack-wsproxy; chmod +x /usr/local/bin/vpnpack-wsproxy
-           cat > /etc/systemd/system/vpnpack-ws.service <<EOF
+# ---------------- WebSocket SSH detras de Nginx ----------------
+# Compatible con X CLOUD modo SSH-Payload: la app manda un payload
+# HTTP GET con Host libre y despues SSH crudo. El proxy Python
+# escucha SOLO en 127.0.0.1 (puerto interno) y Nginx es la puerta
+# publica por una ruta propia (defecto /ws-ssh):
+#  - Con V2Ray+TLS (dominio): la ruta va en el sitio Nginx interno
+#    tras el stream ssl_preread; en el 443 conviven SSL (SNI libre
+#    -> stunnel), V2Ray (SNI del dominio -> /vless y /vmess) y
+#    WebSocket (misma puerta TLS, ruta /ws-ssh). El payload va
+#    dentro de TLS con SNI = dominio; el Host del payload es libre.
+#  - Sin TLS: sitio Nginx propio en 443 en claro (payload tal cual,
+#    Host libre), si el 443 no lo ocupa el stream SSL; si lo ocupa,
+#    la ruta va en el puerto 80 (en el sitio de V2Ray si existe,
+#    o en sitio propio).
+# Seguridad: token secreto en $WS_TOKEN (600, fuera del repo) que
+# la app manda en la cabecera X-VPNPACK-Token; sin token el proxy
+# responde 404 generico. Limites por IP y global en el proxy.
+# Registro guardado: $WS_CONF -> "ruta interno activo puerto_propio"
+# (puerto_propio = sitio propio sin TLS; 0 = sin sitio propio)
+ws_conf() {
+    local ruta="" interno="" activo="" propio=""
+    if [ -f "$WS_CONF" ]; then
+        read -r ruta interno activo propio < "$WS_CONF" 2>/dev/null
+    fi
+    case "$ruta" in /*) ;; *) ruta="/ws-ssh" ;; esac
+    case "$interno" in ''|*[!0-9]*) interno=10003 ;; esac
+    case "$activo" in 1) ;; *) activo=0 ;; esac
+    case "$propio" in ''|*[!0-9]*) propio=0 ;; esac
+    echo "$ruta $interno $activo $propio"
+}
+
+ws_activo() {
+    local ruta interno activo propio
+    read -r ruta interno activo propio <<EOF
+$(ws_conf)
+EOF
+    [ "$activo" = "1" ]
+}
+
+ws_ruta() {
+    local ruta interno activo propio
+    read -r ruta interno activo propio <<EOF
+$(ws_conf)
+EOF
+    echo "$ruta"
+}
+
+# Puerto del sitio propio sin TLS segun el estado actual.
+ws_puerto_propio() {
+    local ruta interno activo propio vp vd vt
+    read -r ruta interno activo propio <<EOF
+$(ws_conf)
+EOF
+    if [ "$propio" -gt 0 ]; then
+        # Si el stream SSL tomo ese puerto, el propio pasa a 80.
+        if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
+            echo 80
+        else
+            echo "$propio"
+        fi
+        return
+    fi
+    if ssl_activo && [ "$(ssl_puerto_publico)" = "443" ]; then
+        echo 80
+    else
+        echo 443
+    fi
+}
+
+# 0 si hace falta sitio Nginx propio (sin TLS) ademas de la ruta
+# que ya va dentro del sitio de V2Ray cuando este existe.
+ws_necesita_sitio_propio() {
+    local vp vd vt propio
+    ws_activo || return 1
+    propio=$(ws_puerto_propio)
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        # Con TLS la ruta ya entra por el 443 del dominio.
+        [ "$vt" = "1" ] && return 1
+        # Si V2Ray ya escucha en ese puerto, la ruta va en su sitio.
+        [ "$vp" = "$propio" ] && return 1
+        # SSL en 443 y V2Ray en claro: la ruta va en el sitio de
+        # V2Ray (80); no hay sitio propio que quepa.
+        if ssl_activo && [ "$(ssl_puerto_publico)" = "443" ]; then
+            return 1
+        fi
+    fi
+    # El sitio propio no puede pisar el puerto del stream SSL.
+    if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Puerto publico principal por donde entra la ruta (para estado).
+ws_puerto_publico() {
+    local vp vd vt
+    if ws_necesita_sitio_propio; then
+        ws_puerto_propio
+        return
+    fi
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        case "$vp" in ''|*[!0-9]*) ;; *) echo "$vp"; return ;; esac
+    fi
+    ws_puerto_propio
+}
+
+# Bloque location de la ruta para meter en un sitio Nginx.
+# Vacio si WebSocket esta desactivado.
+ws_location() {
+    local ruta interno activo propio
+    read -r ruta interno activo propio <<EOF
+$(ws_conf)
+EOF
+    [ "$activo" = "1" ] || return 0
+    cat <<EOF
+    location = $ruta {
+        proxy_pass http://127.0.0.1:$interno;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-VPNPACK-Token \$http_x_vpnpack_token;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+EOF
+}
+
+# Escribe o retira el sitio propio sin TLS segun el estado.
+# No recarga Nginx; devuelve 1 si nginx -t no valida.
+ws_sitio_propio_escribir() {
+    local propio
+    if ! ws_necesita_sitio_propio; then
+        rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO"
+        return 0
+    fi
+    propio=$(ws_puerto_propio)
+    mkdir -p "$(dirname "$WS_SITIO")" "$(dirname "$WS_ACTIVO_SITIO")"
+    cat > "$WS_SITIO.tmp" <<EOF
+# $MARCA - WebSocket SSH detras de Nginx (sin TLS, app X CLOUD)
+server {
+    listen $propio;
+    server_name _;
+
+$(ws_location)
+
+    location / {
+        return 404;
+    }
+}
+EOF
+    mv "$WS_SITIO.tmp" "$WS_SITIO"
+    ln -sf "$WS_SITIO" "$WS_ACTIVO_SITIO"
+    nginx -t >/dev/null 2>&1
+}
+
+# Aplica la ruta en Nginx: sitio de V2Ray (si existe), sitio
+# propio y stream SSL; valida con nginx -t. No recarga.
+ws_nginx_aplicar() {
+    local vp vd vt
+    if [ -e "$NGINX_ACTIVO" ] && [ -f "$NGINXV" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        nginx_v2ray_escribir "$vp" "$vd" "$vt" || return 1
+    fi
+    ws_sitio_propio_escribir || return 1
+    ssl_stream_escribir
+    nginx -t >/dev/null 2>&1
+}
+
+ws_token_asegurar() {
+    mkdir -p "$CONF"
+    if [ ! -s "$WS_TOKEN" ]; then
+        if command -v openssl >/dev/null 2>&1; then
+            openssl rand -hex 24 > "$WS_TOKEN"
+        else
+            python3 -c 'import secrets; print(secrets.token_hex(24))' \
+                > "$WS_TOKEN"
+        fi
+    fi
+    chmod 600 "$WS_TOKEN"
+}
+
+# Explica por donde entra la ruta segun el estado actual.
+ws_explicar_entrada() {
+    local vp vd vt ruta
+    ruta=$(ws_ruta)
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if [ "$vt" = "1" ] && [ "$vd" != "-" ]; then
+            echo "Entrada: Nginx :$vp con TLS (dominio $vd), ruta $ruta."
+            echo "En el 443 conviven SSL (SNI libre), V2Ray y WebSocket:"
+            echo "el SNI del dominio entra a Nginx y la ruta separa."
+            echo "El payload va dentro de TLS (SNI = $vd); el Host del"
+            echo "payload es libre."
+            return
+        fi
+    fi
+    if ws_necesita_sitio_propio; then
+        echo "Entrada: Nginx :$(ws_puerto_propio) sin TLS, ruta $ruta."
+        echo "Payload en claro (SSH-Payload), Host libre."
+        if [ -e "$NGINX_ACTIVO" ]; then
+            echo "Tambien entra por el sitio de V2Ray en :$vp, misma ruta."
+        fi
+        return
+    fi
+    if [ -e "$NGINX_ACTIVO" ]; then
+        echo "Entrada: Nginx :$vp sin TLS (sitio de V2Ray), ruta $ruta."
+        echo "Payload en claro (SSH-Payload), Host libre."
+        if ssl_activo; then
+            echo "El 443 lo usa SSL/TLS; por eso WebSocket va en :$vp."
+        fi
+        return
+    fi
+    echo "Entrada: Nginx :$(ws_puerto_propio) sin TLS, ruta $ruta."
+    echo "Payload en claro (SSH-Payload), Host libre."
+}
+
+# Payload listo para pegar en X CLOUD (solo se muestra en pantalla
+# del servidor; el token no sale de aqui ni va al repo).
+ws_mostrar_payload() {
+    local token
+    ws_token_asegurar
+    token=$(cat "$WS_TOKEN")
+    echo
+    echo -e "${B}Payload para X CLOUD (SSH-Payload):${N}"
+    echo "GET $(ws_ruta) HTTP/1.1[crlf]Host: [host][crlf]Connection: Upgrade[crlf]Upgrade: websocket[crlf]X-VPNPACK-Token: $token[crlf][crlf]"
+    echo "Servidor: $(ip_publica)  Puerto: $(ws_puerto_publico)"
+    echo "El Host [host] es libre; el token es secreto, no lo compartas."
+}
+
+ws_respaldo_guardar() { # directorio
+    mkdir -p "$1"
+    [ -f "$WS_CONF" ] && cp -a "$WS_CONF" "$1/wsconf"
+    [ -f "$WS_SITIO" ] && cp -a "$WS_SITIO" "$1/wssitio"
+    [ -e "$WS_ACTIVO_SITIO" ] && touch "$1/wsactivo"
+    [ -f "$NGINX_SITIO" ] && cp -a "$NGINX_SITIO" "$1/v2sitio"
+    [ -e "$NGINX_ACTIVO" ] && touch "$1/v2activo"
+    [ -f "$SSL_STREAM" ] && cp -a "$SSL_STREAM" "$1/stream"
+    [ -f /etc/systemd/system/vpnpack-ws.service ] \
+        && cp -a /etc/systemd/system/vpnpack-ws.service "$1/wsservice"
+    return 0
+}
+
+ws_respaldo_restaurar() { # directorio
+    if [ -f "$1/wsconf" ]; then cp -a "$1/wsconf" "$WS_CONF"; else rm -f "$WS_CONF"; fi
+    if [ -f "$1/wssitio" ]; then
+        cp -a "$1/wssitio" "$WS_SITIO"
+        if [ -e "$1/wsactivo" ]; then ln -sf "$WS_SITIO" "$WS_ACTIVO_SITIO";
+        else rm -f "$WS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/v2sitio" ]; then
+        cp -a "$1/v2sitio" "$NGINX_SITIO"
+        if [ -e "$1/v2activo" ]; then ln -sf "$NGINX_SITIO" "$NGINX_ACTIVO";
+        else rm -f "$NGINX_ACTIVO"; fi
+    else
+        rm -f "$NGINX_SITIO" "$NGINX_ACTIVO"
+    fi
+    if [ -f "$1/stream" ]; then cp -a "$1/stream" "$SSL_STREAM"; else rm -f "$SSL_STREAM"; fi
+    if [ -f "$1/wsservice" ]; then
+        cp -a "$1/wsservice" /etc/systemd/system/vpnpack-ws.service
+    else
+        rm -f /etc/systemd/system/vpnpack-ws.service
+    fi
+}
+
+# Revierte archivos y servicios. Usa WS_ESTABA / WS_NGINX_ESTABA.
+ws_revertir() { # directorio_respaldo
+    ws_respaldo_restaurar "$1"
+    systemctl daemon-reload 2>/dev/null
+    if [ "${WS_ESTABA:-0}" = "1" ]; then
+        systemctl restart vpnpack-ws 2>/dev/null
+    else
+        systemctl stop vpnpack-ws 2>/dev/null
+    fi
+    if [ "${WS_NGINX_ESTABA:-0}" = "1" ]; then
+        nginx -t >/dev/null 2>&1 && { systemctl reload nginx 2>/dev/null \
+            || systemctl restart nginx 2>/dev/null; }
+    else
+        systemctl stop nginx 2>/dev/null
+    fi
+}
+
+ws_instalar() {
+    local ruta0 interno0 activo0 propio0 ruta interno propio respaldo
+    local ocupantes defecto r vp vd vt
+    read -r ruta0 interno0 activo0 propio0 <<EOF
+$(ws_conf)
+EOF
+    echo -e "${B}WebSocket SSH detras de Nginx${N} (compatible X CLOUD)"
+    echo "El proxy escucha solo en 127.0.0.1 y Nginx abre la ruta."
+    echo "Con dominio+TLS entra por el 443 junto a SSL y V2Ray;"
+    echo "sin TLS entra en claro por 443, o por 80 si SSL usa el 443."
+    echo "Sin el token secreto, la ruta responde 404 como si no existiera."
+    echo
+    read -rp "Ruta propia [$ruta0]: " ruta
+    ruta="${ruta:-$ruta0}"
+    case "$ruta" in /*) ;; *) ruta="/$ruta" ;; esac
+    if ! echo "$ruta" | grep -qE '^/[A-Za-z0-9._~/-]+$' \
+       || [ "$ruta" = "/" ] || [ "$ruta" = "/vless" ] \
+       || [ "$ruta" = "/vmess" ]; then
+        echo -e "${R}Ruta invalida o reservada.${N}"; pausa; return
+    fi
+    # Puerto del sitio propio sin TLS, solo si hace falta sitio.
+    propio="$propio0"
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+    else
+        vp=""; vd="-"; vt=0
+    fi
+    if [ "$vt" = "1" ]; then
+        propio=0
+        echo "Con V2Ray+TLS la ruta va en el sitio del dominio (:$vp)."
+    elif ssl_activo && [ "$(ssl_puerto_publico)" = "443" ] \
+         && [ -e "$NGINX_ACTIVO" ]; then
+        propio=0
+        echo "SSL usa el 443: la ruta va en el sitio de V2Ray (:$vp)."
+    else
+        if ssl_activo && [ "$(ssl_puerto_publico)" = "443" ]; then
+            defecto=80
+        else
+            defecto=443
+        fi
+        [ "$propio" -gt 0 ] && defecto="$propio"
+        while true; do
+            propio=$(preguntar_puerto "$defecto")
+            case "$propio" in ''|*[!0-9]*)
+                echo -e "${R}Puerto invalido.${N}"; continue ;;
+            esac
+            if [ "$propio" -lt 1 ] || [ "$propio" -gt 65535 ] \
+               || [ "$propio" = "22" ]; then
+                echo -e "${R}Ese puerto no sirve.${N}"; continue
+            fi
+            if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
+                echo -e "${A}El puerto $propio lo usa SSL/TLS; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            ocupantes=$(puerto_ocupantes "$propio")
+            if [ -n "$ocupantes" ] \
+               && echo "$ocupantes" | grep -qv nginx; then
+                echo -e "${A}El puerto $propio lo usa otro servicio; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            break
+        done
+    fi
+
+    instalar_paquetes python3 nginx openssl
+    if ! nginx_instalado || ! command -v python3 >/dev/null 2>&1; then
+        echo -e "${R}No se pudo instalar Nginx o python3.${N}"; pausa; return
+    fi
+    if [ ! -f "$BASE/wsproxy.py" ]; then
+        echo -e "${R}Falta $BASE/wsproxy.py; actualiza el script.${N}"
+        pausa; return
+    fi
+
+    # Puerto interno libre (o el guardado si lo tiene el propio proxy).
+    interno="$interno0"
+    ocupantes=$(puerto_ocupantes "$interno")
+    if [ -n "$ocupantes" ] \
+       && echo "$ocupantes" | grep -qvE 'wsproxy|python'; then
+        interno=10003
+        while [ -n "$(puerto_ocupantes "$interno")" ]; do
+            interno=$((interno + 1))
+        done
+    fi
+
+    mkdir -p "$CONF"
+    ws_token_asegurar
+
+    respaldo=$(mktemp -d)
+    ws_respaldo_guardar "$respaldo"
+    WS_ESTABA=0; WS_NGINX_ESTABA=0
+    systemctl is-active --quiet vpnpack-ws 2>/dev/null && WS_ESTABA=1
+    systemctl is-active --quiet nginx 2>/dev/null && WS_NGINX_ESTABA=1
+
+    echo "$ruta $interno 1 $propio" > "$WS_CONF"
+    cp "$BASE/wsproxy.py" /usr/local/bin/vpnpack-wsproxy
+    chmod +x /usr/local/bin/vpnpack-wsproxy
+    cat > /etc/systemd/system/vpnpack-ws.service <<EOF
 [Unit]
-Description=Proxy WebSocket a SSH
+Description=WebSocket SSH detras de Nginx
 After=network.target
 [Service]
-ExecStart=/usr/bin/python3 /usr/local/bin/vpnpack-wsproxy $p 127.0.0.1 $destino $modo
+ExecStart=/usr/bin/python3 /usr/local/bin/vpnpack-wsproxy --port $interno --route $ruta --token-file $WS_TOKEN --dest-port 22 --max-global 64 --max-ip 8 --pad 1
 Restart=always
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
 [Install]
 WantedBy=multi-user.target
 EOF
-           abrir_puerto "$p/tcp"; systemctl daemon-reload
-           systemctl enable --now vpnpack-ws; systemctl restart vpnpack-ws ;;
-        2) systemctl disable --now vpnpack-ws ;;
-        3) echo "Reinstala con la opcion 1 y el puerto nuevo." ;;
-    esac
+
+    if ! ws_nginx_aplicar; then
+        echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+        ws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    systemctl daemon-reload
+    systemctl enable vpnpack-ws >/dev/null 2>&1
+    systemctl restart vpnpack-ws
+    if ! systemctl is-active --quiet vpnpack-ws \
+       || [ -z "$(puerto_ocupantes "$interno")" ]; then
+        echo -e "${R}El proxy WebSocket no arranco; revirtiendo.${N}"
+        ws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+    systemctl enable nginx >/dev/null 2>&1
+    if [ "$WS_NGINX_ESTABA" = "1" ]; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx
+    else
+        systemctl start nginx
+    fi
+    if ! systemctl is-active --quiet nginx; then
+        echo -e "${R}Nginx no arranco; revirtiendo.${N}"
+        ws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    abrir_puerto "$(ws_puerto_publico)/tcp"
+    rm -rf "$respaldo"
+    echo -e "${V}Listo: Nginx -> ruta $ruta -> proxy 127.0.0.1:$interno -> SSH 127.0.0.1:22${N}"
+    ws_explicar_entrada
+    ws_mostrar_payload
     pausa
+}
+
+ws_desactivar() {
+    local ruta interno activo propio respaldo
+    read -r ruta interno activo propio <<EOF
+$(ws_conf)
+EOF
+    if [ "$activo" != "1" ] \
+       && ! systemctl is-active --quiet vpnpack-ws 2>/dev/null; then
+        echo -e "${A}WebSocket ya esta desactivado.${N}"; pausa; return
+    fi
+    respaldo=$(mktemp -d)
+    ws_respaldo_guardar "$respaldo"
+    WS_ESTABA=0; WS_NGINX_ESTABA=0
+    systemctl is-active --quiet vpnpack-ws 2>/dev/null && WS_ESTABA=1
+    systemctl is-active --quiet nginx 2>/dev/null && WS_NGINX_ESTABA=1
+
+    echo "$ruta $interno 0 $propio" > "$WS_CONF"
+    if nginx_instalado && ! ws_nginx_aplicar; then
+        echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+        ws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+    systemctl disable --now vpnpack-ws 2>/dev/null
+    if [ "$WS_NGINX_ESTABA" = "1" ]; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx
+    fi
+    rm -rf "$respaldo"
+    echo -e "${A}WebSocket desactivado (ruta, token y config guardados).${N}"
+    pausa
+}
+
+ws_rotar_token() {
+    local r
+    read -rp "Rotar el token? El payload anterior deja de servir. (s/n): " r
+    [ "$r" = "s" ] || [ "$r" = "S" ] || return
+    mkdir -p "$CONF"
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 24 > "$WS_TOKEN"
+    else
+        python3 -c 'import secrets; print(secrets.token_hex(24))' \
+            > "$WS_TOKEN"
+    fi
+    chmod 600 "$WS_TOKEN"
+    # El proxy lee el token en cada handshake; reiniciar es solo
+    # para cortar las conexiones ya abiertas con el token viejo.
+    if systemctl is-active --quiet vpnpack-ws 2>/dev/null; then
+        systemctl restart vpnpack-ws
+    fi
+    echo -e "${V}Token rotado.${N}"
+    ws_mostrar_payload
+    pausa
+}
+
+proto_ws() {
+    local op
+    while true; do
+        encabezado
+        printf " ${V}WEBSOCKET${N}  ${G}ruta %s · interno 127.0.0.1:%s${N}
+" \
+            "$(ws_ruta)" "$(ws_conf | cut -d' ' -f2)"
+        if ws_activo; then
+            ws_explicar_entrada
+        else
+            echo "Detras de Nginx con token secreto: con TLS entra por"
+            echo "el 443 junto a SSL y V2Ray; sin TLS por 443 o 80."
+        fi
+        echo
+        opciones 1 "Instalar/activar"    2 "Desactivar"
+        opciones 3 "Cambiar ruta"        4 "Rotar token"
+        opciones 5 "Ver payload"         0 "Volver"
+        echo
+        read -rp "► Elige una opción: " op
+        case "$op" in
+            1|3) ws_instalar ;;
+            2) ws_desactivar ;;
+            4) ws_rotar_token ;;
+            5) ws_mostrar_payload; pausa ;;
+            0) return ;;
+        esac
+    done
 }
 
 # ---------------- V2Ray/Xray detras de Nginx ----------------
@@ -809,6 +1323,7 @@ $ssl
         proxy_send_timeout 3600s;
     }
 
+$(ws_location)
     location / {
         return 404;
     }
@@ -996,6 +1511,9 @@ EOF
     [ -f "$XRAY_CONF" ] && respaldo_xray=$(cat "$XRAY_CONF")
     [ -f "$NGINX_SITIO" ] && respaldo_sitio=$(cat "$NGINX_SITIO")
     [ -e "$NGINX_ACTIVO" ] && habia_activo=1
+    local respaldo_ws_sitio="" habia_ws_activo=0
+    [ -f "$WS_SITIO" ] && respaldo_ws_sitio=$(cat "$WS_SITIO")
+    [ -e "$WS_ACTIVO_SITIO" ] && habia_ws_activo=1
 
     echo "$pv $pm" > "$PUERTOSV"
     echo "$puerto $dominio $tls" > "$NGINXV"
@@ -1012,6 +1530,7 @@ EOF
     touch "$DBV"
 
     if ! xray_regenerar || ! nginx_v2ray_escribir "$puerto" "$dominio" "$tls" \
+       || ! ws_sitio_propio_escribir \
        || ! ssl_stream_escribir || ! nginx -t >/dev/null 2>&1; then
         echo -e "${R}Validacion fallida; revirtiendo a la config anterior.${N}"
         if [ -n "$respaldo_puertos" ]; then echo "$respaldo_puertos" > "$PUERTOSV"; else rm -f "$PUERTOSV"; fi
@@ -1024,6 +1543,12 @@ EOF
             [ "$habia_activo" = "1" ] && ln -sf "$NGINX_SITIO" "$NGINX_ACTIVO"
         else
             rm -f "$NGINX_SITIO" "$NGINX_ACTIVO"
+        fi
+        if [ -n "$respaldo_ws_sitio" ]; then
+            printf '%s\n' "$respaldo_ws_sitio" > "$WS_SITIO"
+            [ "$habia_ws_activo" = "1" ] && ln -sf "$WS_SITIO" "$WS_ACTIVO_SITIO"
+        else
+            rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO"
         fi
         ssl_stream_escribir
         nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
@@ -1066,6 +1591,8 @@ EOF
 v2ray_desactivar() {
     systemctl disable --now xray 2>/dev/null
     rm -f "$NGINX_ACTIVO"
+    # Sin sitio de V2Ray, la ruta WebSocket pasa a sitio propio.
+    ws_sitio_propio_escribir
     ssl_stream_escribir
     if nginx_instalado && systemctl is-active --quiet nginx 2>/dev/null; then
         if nginx -t >/dev/null 2>&1; then
@@ -1234,7 +1761,7 @@ proto_slowdns() {
 menu_protocolos() {
     while true; do
         encabezado; estado
-        echo " 1) OpenSSH        2) SSL+Nginx     3) WebSocket py"
+        echo " 1) OpenSSH        2) SSL+Nginx     3) WebSocket"
         echo " 4) V2Ray/Xray     5) SlowDNS"
         echo " 0) Volver"
         read -rp "Opcion: " op
@@ -1390,11 +1917,19 @@ herramienta_banner() {
 
 herramienta_actualizar() {
     echo "Descargando actualizacion desde $REPO_URL"
-    if curl -fsSL "$REPO_URL/vpnpack/vpnpack" -o /tmp/vpnpack.nuevo; then
+    if curl -fsSL "$REPO_URL/vpnpack/vpnpack" -o /tmp/vpnpack.nuevo \
+       && curl -fsSL "$REPO_URL/vpnpack/wsproxy.py" -o /tmp/wsproxy.nuevo; then
         install -m 755 /tmp/vpnpack.nuevo "/usr/local/bin/$COMANDO"
+        mkdir -p "$BASE"
+        install -m 755 /tmp/wsproxy.nuevo "$BASE/wsproxy.py"
+        if [ -e /usr/local/bin/vpnpack-wsproxy ]; then
+            install -m 755 /tmp/wsproxy.nuevo /usr/local/bin/vpnpack-wsproxy
+            systemctl is-active --quiet vpnpack-ws 2>/dev/null \
+                && systemctl restart vpnpack-ws
+        fi
         echo -e "${V}Actualizado. Vuelve a entrar con $COMANDO${N}"
     else
-        echo -e "${R}No se pudo (revisa REPO_URL: aun es placeholder)${N}"
+        echo -e "${R}No se pudo descargar la actualizacion.${N}"
     fi
     pausa
 }
@@ -1403,6 +1938,8 @@ herramienta_desinstalar() {
     local r; read -rp "Quitar $MARCA? No borra protocolos ni usuarios. (s/n): " r
     [ "$r" = "s" ] || return
     systemctl disable --now vpnpack-limite.timer vpnpack-ws 2>/dev/null
+    rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO"
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
     rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy
     rm -f /etc/systemd/system/vpnpack-*.service /etc/systemd/system/vpnpack-*.timer
     systemctl daemon-reload
@@ -1458,7 +1995,7 @@ menu_principal() {
 
     seccion "PROTOCOLOS"
     opciones 8  "OpenSSH"               9  "SSL/TLS+Nginx"
-    opciones 10 "WebSocket Python"      11 "V2Ray/Xray"
+    opciones 10 "WebSocket"             11 "V2Ray/Xray"
     opciones 12 "SlowDNS"
 
     seccion "HERRAMIENTAS"
