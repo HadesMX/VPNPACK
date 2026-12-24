@@ -45,7 +45,8 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   estar activos a la vez).
 - **Herramientas**: puertos/firewall, prueba de velocidad, fail2ban,
   bot de Telegram, banner SSH, CheckUser (vigencia de usuarios para
-  la app, ver abajo), actualizar el script desde el repo y
+  la app, ver abajo), Panel web (administrar el VPS desde el
+  navegador, ver abajo), actualizar el script desde el repo y
   desinstalar el panel (no borra protocolos ni usuarios).
 
 ## Archivos
@@ -248,8 +249,64 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   el sitio TLS propio de MEEKTLS/XH2— no se instala, y si CheckUser
   esta activo ese sitio se mueve a 8444). Recuerda abrir tambien
   8443/tcp en el firewall del proveedor (AWS, etc.).
+- `vpnpack/webpanel` — binario Go estatico del Panel web
+  (fuente `vpnpack/webpanel.go`, solo stdlib; ver la seccion
+  Panel web abajo).
 - `vpnpack/limitar.sh` — limitador de conexiones/vencimientos.
 - Datos en el VPS: `/etc/vpnpack/` (usuarios.db, certificados, clientes).
+
+## Panel web
+
+Administrar el VPS desde el navegador, sin entrar por SSH para
+cada cosa: ver el estado y los protocolos, e instalar,
+desactivar o rotar el token de los protocolos que ya maneja el
+menu (SSL/TLS, WebSocket, MEEKTLS, XH2, XLESS, WireGuard WS,
+XTCP, XUDP, XDNS, V2Ray/Xray y CheckUser).
+
+Se activa desde la terminal, en **Herramientas → Panel web →
+Instalar/activar** (tambien opcion 26 del menu principal). Ahi
+se elige el puerto (defecto **8444**) y se crea el acceso:
+usuario (defecto `admin`) y clave de minimo 8 caracteres,
+pedida dos veces sin eco. La clave nunca viaja como argumento
+de un comando: el menu se la pasa al binario por entorno y el
+binario guarda solo su hash en `/etc/vpnpack/webpanel.admin`
+(permisos 600). Desde ese mismo menu se puede ver la URL,
+cambiar la clave (reinicia el servicio y corta las sesiones
+abiertas), cambiar el puerto conservando el acceso y
+desactivar el panel (puerto, acceso y certificado quedan
+guardados). Servicio systemd `vpnpack-web`, idempotente con
+reversion si no arranca o el puerto no escucha; si el puerto
+elegido ya lo usa otro servicio —CheckUser en 8443 o el sitio
+TLS propio de MEEKTLS/XH2/XLESS/WireGuard WS, que puede caer
+en 8443/8444— el menu avisa y pide otro. Solo se abre ese
+puerto/tcp en el firewall local; recuerda abrirlo tambien en
+el firewall del proveedor (AWS, etc.).
+
+La URL es `https://IP:puerto` (por defecto
+`https://IP:8444`). Es HTTPS con certificado **autofirmado**
+que genera el propio binario en `/etc/vpnpack/webpanel.crt` y
+`.key`, asi que el navegador avisara la primera vez: acepta
+la excepcion solo si la IP es la de tu VPS. La config queda
+en `/etc/vpnpack/webpanel.conf` (`puerto activo`, defecto
+`8444 0`).
+
+Limites honestos:
+
+- Instalar protocolos desde la web usa **las mismas funciones
+  del menu de terminal**, llamadas de forma controlada
+  (`vpnpack --accion <nombre> [arg]`, lista fija sin eval) con
+  los valores por defecto o los del formulario (ruta, puerto
+  o dominio). Lo que el formulario no pide, queda como esta
+  guardado o por defecto; para ajustes finos, el menu de
+  terminal sigue siendo el camino completo.
+- El **dominio con certificado Let's Encrypt (certbot)** de
+  V2Ray y **SlowDNS** se hacen desde la terminal, no desde la
+  web.
+- El acceso se crea y se cambia desde la terminal
+  (Herramientas → Panel web); si olvidas la clave, ahi mismo
+  se pone otra.
+- **No probado todavia en un VPS real**: sintaxis del menu
+  revisada; el binario y su interfaz se prueban aparte.
 
 ## Notas
 

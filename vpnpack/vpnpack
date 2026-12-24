@@ -87,6 +87,15 @@ DNS_PASS="$CONF/dns.pass"
 # contrasenas ni tokens. Registro: $CHECKUSER_CONF -> "8443 activo"
 CHECKUSER_CONF="$CONF/checkuser.conf"
 CHECKUSER_PUERTO=8443
+# Panel web propio: HTTPS directo en su puerto (defecto 8444),
+# certificado autofirmado que genera el binario webpanel
+# ($CONF/webpanel.crt/.key) y acceso admin con hash en
+# $WEB_ADMIN (600, lo crea el binario; la clave nunca va en
+# argv, solo por entorno VPNPACK_WEB_PASS al crearla/cambiarla).
+# Registro: $WEB_CONF -> "puerto activo" (defecto "8444 0").
+WEB_CONF="$CONF/webpanel.conf"
+WEB_ADMIN="$CONF/webpanel.admin"
+WEB_PUERTO_DEFECTO=8444
 REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"  
 VERSION="1.0"
 
@@ -96,7 +105,12 @@ V='\033[1;32m'; R='\033[1;31m'; A='\033[1;33m'; C='\033[1;36m'; B='\033[1;37m'; 
 mkdir -p "$CONF" "$BASE"
 touch "$DB"
 
-pausa() { read -rp "Enter para seguir..." _; }
+# Sin pausa cuando el panel web llama con --accion: ahi stdin
+# trae las respuestas ya validadas y un Enter las consumiria.
+pausa() {
+    [ "${VPNPACK_SIN_PAUSA:-0}" = "1" ] && return 0
+    read -rp "Enter para seguir..." _
+}
 IP_CACHE=$(curl -4 -s --max-time 5 ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
 ip_publica() {
     [ -n "$IP_CACHE" ] || IP_CACHE=$(hostname -I | awk '{print $1}')
@@ -308,6 +322,7 @@ estado() {
     celda_servicio "SlowDNS" "" "dnstt" "53"; echo
     celda_servicio "Fail2ban" "fail2ban" "fail2ban" ""
     celda_servicio "CheckUser" "vpnpack-checkuser" "checkuser" "8443"; echo
+    celda_servicio "Panel web" "vpnpack-web" "vpnpack-web" "$(web_puerto)"; echo
 }
 
 barra() { # porcentaje -> barra de 20 bloques █░
@@ -1560,6 +1575,11 @@ EOF
             fi
         fi
     fi
+    # El panel web tampoco se pisa (8444 por defecto si esta activo).
+    if [ -f "$WEB_CONF" ] && grep -qE '^[0-9]+ 1$' "$WEB_CONF" 2>/dev/null; then
+        local webp; webp=$(cut -d' ' -f1 "$WEB_CONF")
+        while [ "$propio" = "$webp" ]; do propio=$((propio + 1)); done
+    fi
     echo "$propio"
 }
 
@@ -2192,6 +2212,11 @@ EOF
                 propio=8444
             fi
         fi
+    fi
+    # El panel web tampoco se pisa (8444 por defecto si esta activo).
+    if [ -f "$WEB_CONF" ] && grep -qE '^[0-9]+ 1$' "$WEB_CONF" 2>/dev/null; then
+        local webp; webp=$(cut -d' ' -f1 "$WEB_CONF")
+        while [ "$propio" = "$webp" ]; do propio=$((propio + 1)); done
     fi
     echo "$propio"
 }
@@ -2900,6 +2925,11 @@ EOF
             propio=8443
             checkuser_activo && propio=8444
         fi
+    fi
+    # El panel web tampoco se pisa (8444 por defecto si esta activo).
+    if [ -f "$WEB_CONF" ] && grep -qE '^[0-9]+ 1$' "$WEB_CONF" 2>/dev/null; then
+        local webp; webp=$(cut -d' ' -f1 "$WEB_CONF")
+        while [ "$propio" = "$webp" ]; do propio=$((propio + 1)); done
     fi
     echo "$propio"
 }
@@ -3707,6 +3737,11 @@ EOF
             propio=8443
             checkuser_activo && propio=8444
         fi
+    fi
+    # El panel web tampoco se pisa (8444 por defecto si esta activo).
+    if [ -f "$WEB_CONF" ] && grep -qE '^[0-9]+ 1$' "$WEB_CONF" 2>/dev/null; then
+        local webp; webp=$(cut -d' ' -f1 "$WEB_CONF")
+        while [ "$propio" = "$webp" ]; do propio=$((propio + 1)); done
     fi
     echo "$propio"
 }
@@ -6962,88 +6997,528 @@ herramienta_checkuser() {
     done
 }
 
-herramienta_actualizar() {
-    echo "Descargando actualizacion desde $REPO_URL"
-    if curl -fsSL "$REPO_URL/vpnpack/vpnpack" -o /tmp/vpnpack.nuevo \
-       && curl -fsSL "$REPO_URL/vpnpack/wsproxy" -o /tmp/wsproxy.nuevo \
-       && curl -fsSL "$REPO_URL/vpnpack/meek" -o /tmp/meek.nuevo \
-       && curl -fsSL "$REPO_URL/vpnpack/h2" -o /tmp/h2.nuevo \
-       && curl -fsSL "$REPO_URL/vpnpack/xless" -o /tmp/xless.nuevo \
-       && curl -fsSL "$REPO_URL/vpnpack/wgws" -o /tmp/wgws.nuevo \
-       && curl -fsSL "$REPO_URL/vpnpack/tcp" -o /tmp/tcp.nuevo \
-       && curl -fsSL "$REPO_URL/vpnpack/udp" -o /tmp/udp.nuevo \
-       && curl -fsSL "$REPO_URL/vpnpack/dns" -o /tmp/dns.nuevo \
-       && curl -fsSL "$REPO_URL/vpnpack/checkuser" -o /tmp/checkuser.nuevo; then
-        install -m 755 /tmp/vpnpack.nuevo "/usr/local/bin/$COMANDO"
-        mkdir -p "$BASE"
-        install -m 755 /tmp/wsproxy.nuevo "$BASE/wsproxy"
-        install -m 755 /tmp/meek.nuevo "$BASE/meek"
-        install -m 755 /tmp/h2.nuevo "$BASE/h2"
-        install -m 755 /tmp/xless.nuevo "$BASE/xless"
-        install -m 755 /tmp/wgws.nuevo "$BASE/wgws"
-        install -m 755 /tmp/tcp.nuevo "$BASE/tcp"
-        install -m 755 /tmp/udp.nuevo "$BASE/udp"
-        install -m 755 /tmp/dns.nuevo "$BASE/dns"
-        install -m 755 /tmp/checkuser.nuevo "$BASE/checkuser"
-        if [ -e /usr/local/bin/vpnpack-wsproxy ]; then
-            install -m 755 /tmp/wsproxy.nuevo /usr/local/bin/vpnpack-wsproxy
-            systemctl is-active --quiet vpnpack-ws 2>/dev/null \
-                && systemctl restart vpnpack-ws
-        fi
-        if [ -e /usr/local/bin/vpnpack-meektls ]; then
-            install -m 755 /tmp/meek.nuevo /usr/local/bin/vpnpack-meektls
-            systemctl is-active --quiet vpnpack-meektls 2>/dev/null \
-                && systemctl restart vpnpack-meektls
-        fi
-        if [ -e /usr/local/bin/vpnpack-h2 ]; then
-            install -m 755 /tmp/h2.nuevo /usr/local/bin/vpnpack-h2
-            systemctl is-active --quiet vpnpack-h2 2>/dev/null \
-                && systemctl restart vpnpack-h2
-        fi
-        if [ -e /usr/local/bin/vpnpack-xless ]; then
-            install -m 755 /tmp/xless.nuevo /usr/local/bin/vpnpack-xless
-            systemctl is-active --quiet vpnpack-xless 2>/dev/null \
-                && systemctl restart vpnpack-xless
-        fi
-        if [ -e /usr/local/bin/vpnpack-wgws ]; then
-            install -m 755 /tmp/wgws.nuevo /usr/local/bin/vpnpack-wgws
-            systemctl is-active --quiet vpnpack-wgws 2>/dev/null \
-                && systemctl restart vpnpack-wgws
-        fi
-        if [ -e /usr/local/bin/vpnpack-tcp ]; then
-            install -m 755 /tmp/tcp.nuevo /usr/local/bin/vpnpack-tcp
-            systemctl is-active --quiet vpnpack-tcp 2>/dev/null \
-                && systemctl restart vpnpack-tcp
-        fi
-        if [ -e /usr/local/bin/vpnpack-udp ]; then
-            install -m 755 /tmp/udp.nuevo /usr/local/bin/vpnpack-udp
-            systemctl is-active --quiet vpnpack-udp 2>/dev/null \
-                && systemctl restart vpnpack-udp
-        fi
-        if [ -e /usr/local/bin/vpnpack-dns ]; then
-            install -m 755 /tmp/dns.nuevo /usr/local/bin/vpnpack-dns
-            systemctl is-active --quiet vpnpack-dns 2>/dev/null \
-                && systemctl restart vpnpack-dns
-        fi
-        if [ -e /usr/local/bin/vpnpack-checkuser ]; then
-            install -m 755 /tmp/checkuser.nuevo /usr/local/bin/vpnpack-checkuser
-            systemctl is-active --quiet vpnpack-checkuser 2>/dev/null \
-                && systemctl restart vpnpack-checkuser
-        fi
-        echo -e "${V}Actualizado. Vuelve a entrar con $COMANDO${N}"
-    else
-        echo -e "${R}No se pudo descargar la actualizacion.${N}"
+# ---------------- Panel web ----------------
+# HTTPS directo en su puerto (defecto 8444), sin Nginx, con
+# certificado autofirmado que genera el binario webpanel en
+# $CONF/webpanel.crt/.key. El acceso admin lo guarda el binario
+# con hash en $WEB_ADMIN (600); desde aqui solo se crea/cambia
+# pasandole la clave por entorno, nunca como argumento. El
+# panel web llama de vuelta a este script con --accion y
+# respuestas validadas por stdin (ver el dispatcher al final).
+web_conf() {
+    local puerto="" activo=""
+    if [ -f "$WEB_CONF" ]; then
+        read -r puerto activo < "$WEB_CONF" 2>/dev/null
     fi
+    case "$puerto" in ''|*[!0-9]*) puerto="$WEB_PUERTO_DEFECTO" ;; esac
+    if [ "$puerto" -lt 1 ] || [ "$puerto" -gt 65535 ]; then
+        puerto="$WEB_PUERTO_DEFECTO"
+    fi
+    case "$activo" in 1) ;; *) activo=0 ;; esac
+    echo "$puerto $activo"
+}
+
+web_activo() {
+    local puerto activo
+    read -r puerto activo <<EOF
+$(web_conf)
+EOF
+    [ "$activo" = "1" ]
+}
+
+web_puerto() {
+    local puerto activo
+    read -r puerto activo <<EOF
+$(web_conf)
+EOF
+    echo "$puerto"
+}
+
+# Usuario admin guardado: primer campo de $WEB_ADMIN (el resto
+# es el hash y nunca se muestra). Vacio si aun no hay acceso.
+web_admin_usuario() {
+    local usuario=""
+    if [ -s "$WEB_ADMIN" ]; then
+        read -r usuario _ < "$WEB_ADMIN" 2>/dev/null
+        usuario="${usuario%%:*}"
+    fi
+    echo "$usuario"
+}
+
+# Pide usuario y clave (dos veces, sin eco, minimo 8) y se la
+# pasa al binario por entorno para que guarde el hash. Devuelve
+# 0 solo si el binario acepto el acceso.
+web_pedir_acceso() {
+    local defecto usuario clave confirma
+    if [ ! -x "$BASE/webpanel" ]; then
+        echo -e "${R}Falta $BASE/webpanel (binario Go); actualiza el script.${N}"
+        return 1
+    fi
+    defecto=$(web_admin_usuario)
+    [ -n "$defecto" ] || defecto="admin"
+    while true; do
+        read -rp "Usuario del panel web [$defecto]: " usuario || return 1
+        usuario="${usuario:-$defecto}"
+        if [[ "$usuario" =~ ^[^[:space:]:/]+$ ]]; then
+            break
+        fi
+        echo -e "${R}Usuario invalido (sin espacios, : ni /).${N}"
+    done
+    while true; do
+        read -rsp "Clave del panel web (minimo 8): " clave || return 1
+        echo
+        if [ "${#clave}" -lt 8 ]; then
+            echo -e "${R}La clave debe tener al menos 8 caracteres.${N}"
+            continue
+        fi
+        read -rsp "Repite la clave: " confirma || return 1
+        echo
+        if [ "$clave" != "$confirma" ]; then
+            echo -e "${R}Las claves no coinciden; intentalo otra vez.${N}"
+            continue
+        fi
+        break
+    done
+    mkdir -p "$CONF"
+    # La clave va solo en el entorno del binario, nunca en argv.
+    if VPNPACK_WEB_PASS="$clave" "$BASE/webpanel" set-admin \
+            --conf "$CONF" --user "$usuario"; then
+        clave=""; confirma=""
+        echo -e "${V}Acceso del panel web guardado para $usuario.${N}"
+        return 0
+    fi
+    clave=""; confirma=""
+    echo -e "${R}El binario no acepto el acceso; sin cambios.${N}"
+    return 1
+}
+
+# Nombre de quien ya tiene reservado ese puerto en la config,
+# aunque ahora no este escuchando (CheckUser fijo en 8443 y los
+# sitios TLS propios de MEEKTLS/XH2/XLESS/WireGuard WS, que
+# pueden caer en 8443/8444). Vacio si el puerto esta libre de
+# reservas conocidas; quien escucha de verdad se mira aparte
+# con puerto_ocupantes.
+web_puerto_reservado() { # puerto
+    local puerto="$1" vp vd vt
+    if [ "$puerto" = "$CHECKUSER_PUERTO" ] && checkuser_activo; then
+        echo "CheckUser"; return
+    fi
+    if meektls_necesita_sitio_propio \
+       && [ "$puerto" = "$(meektls_puerto_propio)" ]; then
+        echo "el sitio TLS propio de MEEKTLS"; return
+    fi
+    if xh2_necesita_sitio_propio \
+       && [ "$puerto" = "$(xh2_puerto_propio)" ]; then
+        echo "el sitio TLS propio de XH2"; return
+    fi
+    if xless_necesita_sitio_propio \
+       && [ "$puerto" = "$(xless_puerto_propio)" ]; then
+        echo "el sitio TLS propio de XLESS"; return
+    fi
+    if wgws_necesita_sitio_propio \
+       && [ "$puerto" = "$(wgws_puerto_propio)" ]; then
+        echo "el sitio TLS propio de WireGuard WS"; return
+    fi
+    if xless_activo && [ "$(xless_puerto_tls)" -gt 0 ] \
+       && [ "$puerto" = "$(xless_puerto_tls)" ]; then
+        echo "el TLS directo de XLESS"; return
+    fi
+    if ssl_activo && [ "$puerto" = "$(ssl_puerto_publico)" ]; then
+        echo "SSH por SSL"; return
+    fi
+    if ws_necesita_sitio_propio \
+       && [ "$puerto" = "$(ws_puerto_propio)" ]; then
+        echo "el sitio en claro de WebSocket"; return
+    fi
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if [ "$puerto" = "$vp" ]; then
+            echo "V2Ray/Nginx"; return
+        fi
+    fi
+    echo ""
+}
+
+web_mostrar_datos() {
+    local usuario
+    usuario=$(web_admin_usuario)
+    echo
+    echo -e "${B}Datos del panel web:${N}"
+    if web_activo && systemctl is-active --quiet vpnpack-web 2>/dev/null; then
+        echo "Estado: activado"
+    elif web_activo; then
+        echo "Estado: activado en config, pero el servicio no corre (reinstala)"
+    else
+        echo "Estado: desactivado (usa Instalar/activar)"
+    fi
+    echo "URL: https://$(ip_publica):$(web_puerto)"
+    if [ -n "$usuario" ]; then
+        echo "Usuario: $usuario"
+    else
+        echo "Usuario: aun sin acceso creado"
+    fi
+    echo "Certificado autofirmado: el navegador avisara la primera"
+    echo "vez; acepta la excepcion solo si la IP es la de tu VPS."
+    echo "Abre tambien el puerto $(web_puerto)/tcp en el firewall de tu"
+    echo "proveedor (AWS, etc.) si lo tiene cerrado."
+}
+
+web_respaldo_guardar() { # directorio
+    mkdir -p "$1"
+    [ -f "$WEB_CONF" ] && cp -a "$WEB_CONF" "$1/webconf"
+    [ -f /etc/systemd/system/vpnpack-web.service ] \
+        && cp -a /etc/systemd/system/vpnpack-web.service "$1/webservice"
+    [ -f /usr/local/bin/vpnpack-web ] \
+        && cp -a /usr/local/bin/vpnpack-web "$1/webbin"
+    return 0
+}
+
+web_respaldo_restaurar() { # directorio
+    if [ -f "$1/webconf" ]; then cp -a "$1/webconf" "$WEB_CONF"; else rm -f "$WEB_CONF"; fi
+    if [ -f "$1/webservice" ]; then
+        cp -a "$1/webservice" /etc/systemd/system/vpnpack-web.service
+    else
+        rm -f /etc/systemd/system/vpnpack-web.service
+    fi
+    if [ -f "$1/webbin" ]; then
+        cp -a "$1/webbin" /usr/local/bin/vpnpack-web
+    else
+        rm -f /usr/local/bin/vpnpack-web
+    fi
+}
+
+# Revierte archivos y servicio a como estaban antes de instalar.
+# Usa WEB_ESTABA / WEB_HABILITADO del llamador. El acceso admin
+# y el certificado no se tocan: quedan para el siguiente intento.
+web_revertir() { # directorio_respaldo
+    web_respaldo_restaurar "$1"
+    systemctl daemon-reload 2>/dev/null
+    if [ "${WEB_HABILITADO:-0}" = "1" ]; then
+        systemctl enable vpnpack-web >/dev/null 2>&1
+    else
+        systemctl disable vpnpack-web >/dev/null 2>&1
+    fi
+    if [ "${WEB_ESTABA:-0}" = "1" ]; then
+        systemctl restart vpnpack-web 2>/dev/null
+    else
+        systemctl stop vpnpack-web 2>/dev/null
+    fi
+}
+
+# Instala/activa el panel web; tambien sirve para cambiar el
+# puerto (el acceso ya creado se conserva y no se vuelve a pedir).
+web_instalar() {
+    local respaldo ocupantes puerto defecto reservado
+    echo -e "${B}Panel web${N} (administrar el VPS desde el navegador, HTTPS)"
+    echo "Certificado autofirmado y acceso con usuario y clave."
+    if [ ! -x "$BASE/webpanel" ]; then
+        echo -e "${R}Falta $BASE/webpanel (binario Go); actualiza el script.${N}"
+        pausa; return 1
+    fi
+    defecto=$(web_puerto)
+    while true; do
+        puerto=$(preguntar_puerto "$defecto")
+        case "$puerto" in ''|*[!0-9]*)
+            echo -e "${R}Puerto invalido.${N}"; continue ;;
+        esac
+        if [ "$puerto" -lt 1 ] || [ "$puerto" -gt 65535 ]; then
+            echo -e "${R}Ese puerto no sirve (1-65535).${N}"; continue
+        fi
+        reservado=$(web_puerto_reservado "$puerto")
+        if [ -n "$reservado" ]; then
+            echo -e "${A}El puerto $puerto lo usa $reservado; elige otro.${N}"
+            defecto="$puerto"; continue
+        fi
+        # Si otro servicio ya escucha ahi (y no es el propio panel
+        # web al reinstalar), no se pisa: se pide otro puerto.
+        ocupantes=$(puerto_ocupantes "$puerto")
+        if [ -n "$ocupantes" ] \
+           && echo "$ocupantes" | grep -qvE 'vpnpack-web|webpanel'; then
+            echo -e "${A}El puerto $puerto lo usa otro servicio; elige otro.${N}"
+            defecto="$puerto"; continue
+        fi
+        break
+    done
+    if [ -z "$(web_admin_usuario)" ]; then
+        echo "Primero crea el acceso del panel web:"
+        if ! web_pedir_acceso; then
+            pausa; return 1
+        fi
+    fi
+
+    mkdir -p "$CONF"
+    respaldo=$(mktemp -d)
+    web_respaldo_guardar "$respaldo"
+    WEB_ESTABA=0; WEB_HABILITADO=0
+    systemctl is-active --quiet vpnpack-web 2>/dev/null && WEB_ESTABA=1
+    systemctl is-enabled --quiet vpnpack-web 2>/dev/null && WEB_HABILITADO=1
+
+    echo "$puerto 1" > "$WEB_CONF"
+    install -m 755 "$BASE/webpanel" /usr/local/bin/vpnpack-web
+    cat > /etc/systemd/system/vpnpack-web.service <<EOF
+[Unit]
+Description=Panel web $MARCA (HTTPS $puerto)
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/vpnpack-web --conf $CONF --port $puerto
+Restart=always
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable vpnpack-web >/dev/null 2>&1
+    systemctl restart vpnpack-web
+    sleep 1
+    if ! systemctl is-active --quiet vpnpack-web \
+       || [ -z "$(puerto_ocupantes "$puerto")" ]; then
+        echo -e "${R}El panel web no arranco; revirtiendo.${N}"
+        web_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return 1
+    fi
+
+    abrir_puerto "$puerto/tcp"
+    rm -rf "$respaldo"
+    echo -e "${V}Listo: panel web en https://$(ip_publica):$puerto${N}"
+    web_mostrar_datos
+    pausa
+}
+
+web_desactivar() {
+    local respaldo puerto
+    if ! web_activo \
+       && ! systemctl is-active --quiet vpnpack-web 2>/dev/null; then
+        echo -e "${A}El panel web ya esta desactivado.${N}"; pausa; return
+    fi
+    puerto=$(web_puerto)
+    respaldo=$(mktemp -d)
+    web_respaldo_guardar "$respaldo"
+    WEB_ESTABA=0; WEB_HABILITADO=0
+    systemctl is-active --quiet vpnpack-web 2>/dev/null && WEB_ESTABA=1
+    systemctl is-enabled --quiet vpnpack-web 2>/dev/null && WEB_HABILITADO=1
+    echo "$puerto 0" > "$WEB_CONF"
+    systemctl disable --now vpnpack-web 2>/dev/null
+    if systemctl is-active --quiet vpnpack-web 2>/dev/null; then
+        echo -e "${R}No se pudo detener el panel web; revirtiendo.${N}"
+        web_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return 1
+    fi
+    rm -rf "$respaldo"
+    echo -e "${A}Panel web desactivado (puerto, acceso y certificado guardados).${N}"
+    pausa
+}
+
+# Cambia usuario/clave y, si el panel esta corriendo, lo reinicia
+# para cortar las sesiones abiertas con la clave anterior.
+web_cambiar_clave() {
+    if ! web_pedir_acceso; then
+        pausa; return 1
+    fi
+    if systemctl is-active --quiet vpnpack-web 2>/dev/null; then
+        if systemctl restart vpnpack-web; then
+            echo "Panel web reiniciado: sesiones anteriores cortadas."
+        else
+            echo -e "${R}No se pudo reiniciar el panel web; revisa el servicio.${N}"
+            pausa; return 1
+        fi
+    fi
+    web_mostrar_datos
+    pausa
+}
+
+herramienta_web() {
+    local op usuario
+    while true; do
+        encabezado
+        printf " ${V}Panel web${N}  ${G}HTTPS :%s · certificado autofirmado${N}\n" \
+            "$(web_puerto)"
+        echo "Administra el VPS desde el navegador con usuario y clave."
+        if web_activo; then
+            echo "Estado: activado en el puerto $(web_puerto)."
+        else
+            echo "Estado: desactivado."
+        fi
+        usuario=$(web_admin_usuario)
+        [ -n "$usuario" ] && echo "Usuario: $usuario"
+        echo
+        opciones 1 "Instalar/activar"    2 "Desactivar"
+        opciones 3 "Ver URL y datos"     4 "Cambiar clave"
+        opciones 5 "Cambiar puerto"      0 "Volver"
+        echo
+        read -rp "► Elige una opción: " op
+        case "$op" in
+            1) web_instalar ;;
+            2) web_desactivar ;;
+            3) web_mostrar_datos; pausa ;;
+            4) web_cambiar_clave ;;
+            5) web_instalar ;;
+            0) return ;;
+        esac
+    done
+}
+
+# --- Actualizacion del script -------------------------------------
+# Los binarios Go NO viajan en el repo de GitHub (solo su fuente
+# .go), asi que actualizar = descargar los .go y compilarlos aqui.
+# El codigo necesita Go >= 1.19 (any, atomic tipado) y Ubuntu
+# 22.04 trae Go 1.18 por apt: si el Go del sistema es viejo o no
+# hay, se baja el tarball oficial con verificacion SHA-256.
+ACT_GO_VERSION="1.24.2"
+ACT_GO_SHA256_AMD64="68097bd680839cbc9d464a0edce4f7c333975e27a90246890e9f1078c7e702ad"
+ACT_GO_SHA256_ARM64="756274ea4b68fa5535eb9fe2559889287d725a8da63c6aae4d5f23778c229f4b"
+ACT_BINARIOS="wsproxy meek h2 xless wgws tcp udp dns checkuser webpanel"
+
+actualizacion_es_elf() {
+    [ -s "$1" ] || return 1
+    [ "$(dd if="$1" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]
+}
+
+actualizacion_go_ok() {
+    # ok si el go de $1 es >= 1.21
+    local v mayor menor
+    [ -x "$1" ] || return 1
+    v="$("$1" version 2>/dev/null | sed -n 's/.*go\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')"
+    [ -n "$v" ] || return 1
+    mayor="${v%% *}"; menor="${v##* }"
+    [ "$mayor" -gt 1 ] && return 0
+    [ "$mayor" -eq 1 ] && [ "$menor" -ge 21 ]
+}
+
+# Deja la ruta de un Go usable en ACT_GO_BIN; devuelve 1 con
+# mensaje claro si no se pudo.
+ACT_GO_BIN=""
+actualizacion_asegurar_go() {
+    local tmp="$1" arch sha tarball
+    if command -v go >/dev/null 2>&1 && actualizacion_go_ok "$(command -v go)"; then
+        ACT_GO_BIN="$(command -v go)"; return 0
+    fi
+    if actualizacion_go_ok /usr/local/go/bin/go; then
+        ACT_GO_BIN="/usr/local/go/bin/go"; return 0
+    fi
+    case "$(uname -m)" in
+        x86_64|amd64)  arch="amd64"; sha="$ACT_GO_SHA256_AMD64" ;;
+        aarch64|arm64) arch="arm64"; sha="$ACT_GO_SHA256_ARM64" ;;
+        *) echo -e "${R}Arquitectura $(uname -m) no soportada para descargar Go; instala Go >= 1.21 a mano y reintenta.${N}"; return 1 ;;
+    esac
+    tarball="go$ACT_GO_VERSION.linux-$arch.tar.gz"
+    if ! command -v tar >/dev/null 2>&1 || ! command -v gzip >/dev/null 2>&1 \
+       || ! command -v curl >/dev/null 2>&1; then
+        apt-get update -qq \
+            && DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl tar gzip \
+            || { echo -e "${R}No se pudieron instalar curl/tar/gzip para descargar Go.${N}"; return 1; }
+    fi
+    echo "Descargando Go $ACT_GO_VERSION oficial ($arch) para compilar..."
+    if ! curl -fsSL "https://go.dev/dl/$tarball" -o "$tmp/$tarball"; then
+        echo -e "${R}No se pudo descargar Go desde https://go.dev/dl/$tarball${N}"
+        return 1
+    fi
+    if ! echo "$sha  $tmp/$tarball" | sha256sum -c - >/dev/null 2>&1; then
+        echo -e "${R}El tarball de Go no paso la verificacion SHA-256; no se instalo nada.${N}"
+        return 1
+    fi
+    rm -rf /usr/local/go
+    if ! tar -C /usr/local -xzf "$tmp/$tarball"; then
+        echo -e "${R}No se pudo descomprimir Go en /usr/local (falta tar/gzip?).${N}"
+        return 1
+    fi
+    if ! actualizacion_go_ok /usr/local/go/bin/go; then
+        echo -e "${R}Go quedo instalado pero no responde como se espera.${N}"
+        return 1
+    fi
+    ACT_GO_BIN="/usr/local/go/bin/go"
+    echo "Go listo: $("$ACT_GO_BIN" version)"
+}
+
+herramienta_actualizar() {
+    local tmp nombre fuente salida ok=1
+    tmp="$(mktemp -d)" || { echo -e "${R}No se pudo crear carpeta temporal.${N}"; pausa; return; }
+    echo "Descargando actualizacion desde $REPO_URL"
+    # Primero se descarga y compila TODO en temporal; solo si todo
+    # sale bien se reemplaza lo instalado (sin actualizaciones a medias).
+    if ! curl -fsSL "$REPO_URL/vpnpack/vpnpack" -o "$tmp/vpnpack.nuevo" \
+       || ! curl -fsSL "$REPO_URL/vpnpack/limitar.sh" -o "$tmp/limitar.nuevo"; then
+        echo -e "${R}No se pudo descargar el panel desde $REPO_URL${N}"
+        ok=0
+    elif [ ! -s "$tmp/vpnpack.nuevo" ] || ! bash -n "$tmp/vpnpack.nuevo" \
+         || [ ! -s "$tmp/limitar.nuevo" ] || ! bash -n "$tmp/limitar.nuevo"; then
+        echo -e "${R}El panel descargado no paso la revision de sintaxis; no se toco nada.${N}"
+        ok=0
+    fi
+    if [ "$ok" = "1" ] && ! actualizacion_asegurar_go "$tmp"; then
+        ok=0
+    fi
+    if [ "$ok" = "1" ]; then
+        for nombre in $ACT_BINARIOS; do
+            fuente="$tmp/$nombre.go"; salida="$tmp/$nombre.nuevo"
+            if ! curl -fsSL "$REPO_URL/vpnpack/$nombre.go" -o "$fuente"; then
+                echo -e "${R}No se pudo descargar $nombre.go desde $REPO_URL${N}"
+                ok=0; break
+            fi
+            if [ ! -s "$fuente" ] || ! grep -q '^package main' "$fuente"; then
+                echo -e "${R}$nombre.go no parece codigo Go valido; no se toco nada.${N}"
+                ok=0; break
+            fi
+            echo "Compilando $nombre..."
+            if ! (cd "$tmp" && CGO_ENABLED=0 GOPROXY=off GOTOOLCHAIN=local \
+                    "$ACT_GO_BIN" build -trimpath -ldflags="-s -w" -o "$salida" "$nombre.go"); then
+                echo -e "${R}Fallo la compilacion de $nombre (error de Go arriba); no se toco nada.${N}"
+                ok=0; break
+            fi
+            if ! actualizacion_es_elf "$salida"; then
+                echo -e "${R}El binario compilado $nombre no es un ELF valido; no se toco nada.${N}"
+                ok=0; break
+            fi
+            chmod +x "$salida"
+            echo "  $nombre OK"
+        done
+    fi
+    if [ "$ok" != "1" ]; then
+        rm -rf "$tmp"
+        echo -e "${R}Actualizacion cancelada; la version instalada sigue igual.${N}"
+        pausa
+        return
+    fi
+    mkdir -p "$BASE" "$BASE/src"
+    install -m 755 "$tmp/vpnpack.nuevo" "/usr/local/bin/$COMANDO"
+    install -m 755 "$tmp/vpnpack.nuevo" "$BASE/vpnpack"
+    install -m 755 "$tmp/limitar.nuevo" "$BASE/limitar.sh"
+    for nombre in $ACT_BINARIOS; do
+        install -m 755 "$tmp/$nombre.nuevo" "$BASE/$nombre"
+        cp "$tmp/$nombre.go" "$BASE/src/$nombre.go"
+    done
+    # Refresca las copias en /usr/local/bin de los servicios ya
+    # instalados y reinicia los que esten activos.
+    local par binario servicio
+    for par in "wsproxy vpnpack-wsproxy vpnpack-ws" \
+               "meek vpnpack-meektls vpnpack-meektls" \
+               "h2 vpnpack-h2 vpnpack-h2" \
+               "xless vpnpack-xless vpnpack-xless" \
+               "wgws vpnpack-wgws vpnpack-wgws" \
+               "tcp vpnpack-tcp vpnpack-tcp" \
+               "udp vpnpack-udp vpnpack-udp" \
+               "dns vpnpack-dns vpnpack-dns" \
+               "checkuser vpnpack-checkuser vpnpack-checkuser" \
+               "webpanel vpnpack-web vpnpack-web"; do
+        set -- $par; binario="$1"; servicio="$3"
+        if [ -e "/usr/local/bin/$2" ]; then
+            install -m 755 "$tmp/$binario.nuevo" "/usr/local/bin/$2"
+            systemctl is-active --quiet "$servicio" 2>/dev/null \
+                && systemctl restart "$servicio"
+        fi
+    done
+    rm -rf "$tmp"
+    echo -e "${V}Actualizado. Vuelve a entrar con $COMANDO${N}"
     pausa
 }
 
 herramienta_desinstalar() {
     local r; read -rp "Quitar $MARCA? No borra protocolos ni usuarios. (s/n): " r
     [ "$r" = "s" ] || return
-    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-h2 vpnpack-xless vpnpack-wgws vpnpack-tcp vpnpack-udp vpnpack-dns vpnpack-checkuser 2>/dev/null
+    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-h2 vpnpack-xless vpnpack-wgws vpnpack-tcp vpnpack-udp vpnpack-dns vpnpack-checkuser vpnpack-web 2>/dev/null
     rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO" "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" "$XH2_SITIO" "$XH2_ACTIVO_SITIO" "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO" "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
     nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
-    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-h2 /usr/local/bin/vpnpack-xless /usr/local/bin/vpnpack-wgws /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns /usr/local/bin/vpnpack-checkuser
+    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-h2 /usr/local/bin/vpnpack-xless /usr/local/bin/vpnpack-wgws /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns /usr/local/bin/vpnpack-checkuser /usr/local/bin/vpnpack-web
     rm -f /etc/systemd/system/vpnpack-*.service /etc/systemd/system/vpnpack-*.timer
     systemctl daemon-reload
     echo -e "${V}Panel desinstalado. Datos en $CONF y $BASE quedan como respaldo.${N}"
@@ -7061,12 +7536,14 @@ menu_herramientas() {
         echo " 6) CheckUser"
         echo " 7) Actualizar script"
         echo " 8) Desinstalar panel"
+        echo " 9) Panel web"
         echo " 0) Volver"
         read -rp "Opcion: " op
         case "$op" in
             1) herramienta_puertos;; 2) herramienta_speed;; 3) herramienta_fail2ban;;
             4) herramienta_bot;; 5) herramienta_banner;; 6) herramienta_checkuser;;
             7) herramienta_actualizar;; 8) herramienta_desinstalar;;
+            9) herramienta_web;;
             0) return;;
         esac
     done
@@ -7109,12 +7586,254 @@ menu_principal() {
     opciones 20 "Puertos / firewall"    21 "Prueba de velocidad"
     opciones 22 "Fail2ban"              23 "Bot de Telegram"
     opciones 24 "Banner SSH"            25 "CheckUser"
+    opciones 26 "Panel web"
 
     seccion "SISTEMA"
-    opciones 26 "Actualizar script"     27 "Desinstalar panel"
+    opciones 27 "Actualizar script"     28 "Desinstalar panel"
     opciones 0  "Salir"
     echo
 }
+
+# ---------------- Desinstalar un protocolo ----------------
+# Desinstalar = desactivar + quitar servicio, copia del binario
+# en /usr/local/bin y la configuracion propia del protocolo
+# (conf, token/clave, certificado). NO borra las bases de
+# usuarios (usuarios.db, v2ray.db, xless.db, wgws-peers.db) ni
+# el binario/fuente en $BASE, para poder reinstalar desde el
+# menu o el panel web. Lo que si se pierde (token/clave,
+# certificado, dominio) se avisa en la confirmacion. Las reglas
+# de firewall no se tocan: el puerto puede ser compartido.
+confirmar_desinstalar() { # nombre aviso
+    local r
+    echo -e "${A}Desinstalar $1 quita su servicio y su configuracion.$2${N}"
+    read -rp "Seguro? (s/n): " r
+    [ "$r" = "s" ] || { echo "Cancelado, sin cambios."; pausa; return 1; }
+}
+
+# Recarga Nginx si esta activo y la config valida.
+desinstalar_nginx_recargar() {
+    if nginx_instalado && systemctl is-active --quiet nginx 2>/dev/null; then
+        if nginx -t >/dev/null 2>&1; then
+            systemctl reload nginx 2>/dev/null
+        else
+            echo -e "${A}nginx -t no valida; no se recargo Nginx.${N}"
+        fi
+    fi
+}
+
+# Quita unidad systemd y copia del binario de un protocolo Go.
+desinstalar_servicio() { # unidad binario_en_usr_local
+    systemctl disable --now "$1" 2>/dev/null
+    rm -f "/etc/systemd/system/$1.service" "/usr/local/bin/$2"
+    systemctl daemon-reload 2>/dev/null
+}
+
+ssl_desinstalar() {
+    confirmar_desinstalar "SSL+Nginx" \
+        " Se borra el certificado de stunnel; los usuarios SSH no se tocan." || return
+    ssl_desactivar
+    rm -f "$SSL_CONF" "$SSL_STUNNEL_CONF" "$CONF/stunnel.pem"
+    ssl_stream_escribir
+    ws_sitio_propio_escribir
+    sitios_tls_propios_escribir
+    desinstalar_nginx_recargar
+    echo -e "${V}SSL+Nginx desinstalado. Usuarios SSH intactos.${N}"
+    pausa
+}
+
+ws_desinstalar() {
+    confirmar_desinstalar "WebSocket" \
+        " Se borra su token: al reinstalar se genera uno nuevo y hay que actualizar la app." || return
+    ws_desactivar
+    desinstalar_servicio vpnpack-ws vpnpack-wsproxy
+    rm -f "$WS_CONF" "$WS_TOKEN"
+    xh2_nginx_aplicar >/dev/null 2>&1
+    desinstalar_nginx_recargar
+    echo -e "${V}WebSocket desinstalado.${N}"
+    pausa
+}
+
+meektls_desinstalar() {
+    confirmar_desinstalar "MEEKTLS" \
+        " Se borran su token y su certificado: al reinstalar se generan nuevos y hay que actualizar la app." || return
+    meektls_desactivar
+    desinstalar_servicio vpnpack-meektls vpnpack-meektls
+    rm -f "$MEEKTLS_CONF" "$MEEK_TOKEN" "$MEEKTLS_PEM"
+    xh2_nginx_aplicar >/dev/null 2>&1
+    desinstalar_nginx_recargar
+    echo -e "${V}MEEKTLS desinstalado.${N}"
+    pausa
+}
+
+xh2_desinstalar() {
+    confirmar_desinstalar "XH2" \
+        " Se borran su token y su certificado: al reinstalar se generan nuevos y hay que actualizar la app." || return
+    xh2_desactivar
+    desinstalar_servicio vpnpack-h2 vpnpack-h2
+    rm -f "$XH2_CONF" "$H2_TOKEN" "$XH2_PEM"
+    xh2_nginx_aplicar >/dev/null 2>&1
+    desinstalar_nginx_recargar
+    echo -e "${V}XH2 desinstalado.${N}"
+    pausa
+}
+
+xless_desinstalar() {
+    confirmar_desinstalar "XLESS" \
+        " Se borra su certificado; los usuarios XLESS (xless.db) se conservan." || return
+    xless_desactivar
+    desinstalar_servicio vpnpack-xless vpnpack-xless
+    rm -f "$XLESS_CONF" "$XLESS_PEM"
+    xh2_nginx_aplicar >/dev/null 2>&1
+    desinstalar_nginx_recargar
+    echo -e "${V}XLESS desinstalado. Usuarios conservados en $XLESS_DB.${N}"
+    pausa
+}
+
+wgws_desinstalar() {
+    confirmar_desinstalar "WireGuard WS" \
+        " Se borran su token, su certificado y la interfaz wg-vpnpack; los peers y las llaves del servidor se conservan." || return
+    wgws_desactivar
+    desinstalar_servicio vpnpack-wgws vpnpack-wgws
+    systemctl disable "wg-quick@$WG_IFACE" 2>/dev/null
+    rm -f "$WGWS_CONF" "$WGWS_TOKEN" "$WGWS_PEM" "$WG_CONF_FILE" \
+          "$WGWS_SYSCTL" "$WGWS_IPFORWARD_PREV"
+    xh2_nginx_aplicar >/dev/null 2>&1
+    desinstalar_nginx_recargar
+    echo -e "${V}WireGuard WS desinstalado. Peers conservados en $WGWS_DB.${N}"
+    pausa
+}
+
+tcp_desinstalar() {
+    confirmar_desinstalar "$TCP_NOMBRE" \
+        " Se borra su contrasena: al reinstalar se genera una nueva y hay que actualizar la app." || return
+    tcp_desactivar
+    desinstalar_servicio vpnpack-tcp vpnpack-tcp
+    rm -f "$TCP_CONF" "$TCP_PASS"
+    echo -e "${V}$TCP_NOMBRE desinstalado.${N}"
+    pausa
+}
+
+udp_desinstalar() {
+    confirmar_desinstalar "$UDP_NOMBRE" \
+        " Se borra su contrasena: al reinstalar se genera una nueva y hay que actualizar la app." || return
+    udp_desactivar
+    desinstalar_servicio vpnpack-udp vpnpack-udp
+    rm -f "$UDP_CONF" "$UDP_PASS"
+    echo -e "${V}$UDP_NOMBRE desinstalado.${N}"
+    pausa
+}
+
+dns_desinstalar() {
+    confirmar_desinstalar "$DNS_NOMBRE" \
+        " Se borran su contrasena y el dominio NS guardado: al reinstalar hay que ponerlos de nuevo." || return
+    dns_desactivar
+    desinstalar_servicio vpnpack-dns vpnpack-dns
+    rm -f "$DNS_CONF" "$DNS_PASS"
+    echo -e "${V}$DNS_NOMBRE desinstalado.${N}"
+    pausa
+}
+
+v2ray_desinstalar() {
+    confirmar_desinstalar "V2Ray/Xray + Hysteria2" \
+        " Se borran el binario Xray, su config, el sitio Nginx y la clave Salamander; los usuarios (v2ray.db) se conservan." || return
+    v2ray_desactivar
+    systemctl disable --now xray 2>/dev/null
+    rm -f /etc/systemd/system/xray.service /usr/local/bin/xray \
+          "$XRAY_CONF" "$NGINX_SITIO" "$NGINX_ACTIVO" \
+          "$NGINXV" "$PUERTOSV" "$HY_CONF" "$HY_CRT" "$HY_KEY"
+    systemctl daemon-reload 2>/dev/null
+    ws_sitio_propio_escribir
+    sitios_tls_propios_escribir
+    ssl_stream_escribir
+    desinstalar_nginx_recargar
+    echo -e "${V}V2Ray/Xray desinstalado. Usuarios conservados en $DBV.${N}"
+    pausa
+}
+
+# ---------------- Acciones del panel web ----------------
+# El panel web (binario webpanel) llama de forma controlada:
+#   vpnpack --accion <nombre> [arg]
+# con las respuestas ya validadas por stdin (ruta/puerto/dominio
+# con defecto vacio, confirmaciones s/n) y VPNPACK_SIN_PAUSA=1.
+# Lista fija de acciones, sin eval y sin pasar datos sin validar:
+# el unico argumento posible es la lista de puertos de XTCP/XUDP
+# o el dominio de XDNS, y se valida aqui antes de usarlo. Se
+# sale con el codigo que devuelva la funcion llamada.
+accion_puertos_validos() { # lista "8080,90"
+    local lista="$1" puerto
+    [[ "$lista" =~ ^[0-9,]+$ ]] || return 1
+    case "$lista" in ,*|*,) return 1 ;; esac
+    local IFS=','
+    for puerto in $lista; do
+        case "$puerto" in ''|*[!0-9]*) return 1 ;; esac
+        [ "${#puerto}" -le 5 ] || return 1
+        [ "$puerto" -ge 1 ] 2>/dev/null \
+            && [ "$puerto" -le 65535 ] 2>/dev/null || return 1
+    done
+    return 0
+}
+
+if [ "${1:-}" = "--accion" ]; then
+    export VPNPACK_SIN_PAUSA=1
+    case "${2:-}" in
+        ssl-instalar) ssl_instalar ;;
+        ssl-desactivar) ssl_desactivar ;;
+        ssl-desinstalar) ssl_desinstalar ;;
+        ws-instalar) ws_instalar ;;
+        ws-desactivar) ws_desactivar ;;
+        ws-desinstalar) ws_desinstalar ;;
+        ws-rotar) ws_rotar_token ;;
+        meek-instalar) meektls_instalar ;;
+        meek-desactivar) meektls_desactivar ;;
+        meek-desinstalar) meektls_desinstalar ;;
+        meek-rotar) meektls_rotar_token ;;
+        xh2-instalar) xh2_instalar ;;
+        xh2-desactivar) xh2_desactivar ;;
+        xh2-desinstalar) xh2_desinstalar ;;
+        xh2-rotar) xh2_rotar_token ;;
+        xless-instalar) xless_instalar ;;
+        xless-desactivar) xless_desactivar ;;
+        xless-desinstalar) xless_desinstalar ;;
+        wgws-instalar) wgws_instalar ;;
+        wgws-desactivar) wgws_desactivar ;;
+        wgws-desinstalar) wgws_desinstalar ;;
+        wgws-rotar) wgws_rotar_token ;;
+        tcp-instalar)
+            if ! accion_puertos_validos "${3:-}"; then
+                echo "Puertos invalidos para tcp-instalar" >&2
+                exit 2
+            fi
+            tcp_instalar "$3" ;;
+        tcp-desactivar) tcp_desactivar ;;
+        tcp-desinstalar) tcp_desinstalar ;;
+        udp-instalar)
+            if ! accion_puertos_validos "${3:-}"; then
+                echo "Puertos invalidos para udp-instalar" >&2
+                exit 2
+            fi
+            udp_instalar "$3" ;;
+        udp-desactivar) udp_desactivar ;;
+        udp-desinstalar) udp_desinstalar ;;
+        dns-instalar)
+            accion_dominio=$(printf '%s' "${3:-}" | tr 'A-Z' 'a-z')
+            if ! dns_dominio_valido "$accion_dominio"; then
+                echo "Dominio invalido para dns-instalar" >&2
+                exit 2
+            fi
+            dns_instalar "$accion_dominio" ;;
+        dns-desactivar) dns_desactivar ;;
+        dns-desinstalar) dns_desinstalar ;;
+        v2ray-instalar) v2ray_instalar ;;
+        v2ray-desactivar) v2ray_desactivar ;;
+        v2ray-desinstalar) v2ray_desinstalar ;;
+        checkuser-instalar) checkuser_instalar ;;
+        checkuser-desactivar) checkuser_desactivar ;;
+        *)
+            echo "Accion desconocida: ${2:-}" >&2
+            exit 2 ;;
+    esac
+    exit $?
+fi
 
 while true; do
     menu_principal
@@ -7133,7 +7852,8 @@ while true; do
         20) herramienta_puertos;; 21) herramienta_speed;;
         22) herramienta_fail2ban;; 23) herramienta_bot;;
         24) herramienta_banner;; 25) herramienta_checkuser;;
-        26) herramienta_actualizar;; 27) herramienta_desinstalar;;
+        26) herramienta_web;;
+        27) herramienta_actualizar;; 28) herramienta_desinstalar;;
         0) exit 0;;
     esac
 done

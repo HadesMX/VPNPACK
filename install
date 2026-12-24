@@ -4,31 +4,144 @@
 #   apt-get update && apt-get install -y ca-certificates curl wget \
 #     && wget https://raw.githubusercontent.com/HadesMX/VPNPACK/main/install \
 #     && bash install && vpnpack
+#
+# Los binarios Go (wsproxy, meek, h2, xless, wgws, tcp, udp,
+# dns, checkuser, webpanel) NO viajan en el repo de GitHub:
+# solo viaja su codigo fuente .go. Por eso, si los binarios no
+# vienen junto al instalador (ZIP/local), aqui se descargan los
+# .go y se compilan en esta VPS. Si ya vienen junto al
+# instalador y son binarios ELF validos, se usan tal cual.
 set -e
 MARCA="${MARCA:-VPNPACK}"
-REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"  
+REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"
 BASE="/opt/vpnpack"
+BINARIOS="wsproxy meek h2 xless wgws tcp udp dns checkuser webpanel"
+# El codigo usa any y sync/atomic tipado: necesita Go >= 1.19.
+# Ubuntu 22.04 trae Go 1.18 por apt, asi que si el Go del
+# sistema es viejo (o no hay), se baja el tarball oficial.
+GO_VERSION="1.24.2"
+GO_SHA256_AMD64="68097bd680839cbc9d464a0edce4f7c333975e27a90246890e9f1078c7e702ad"
+GO_SHA256_ARM64="756274ea4b68fa5535eb9fe2559889287d725a8da63c6aae4d5f23778c229f4b"
+GO_MIN_MAYOR=1
+GO_MIN_MENOR=21
 
-[ "$(id -u)" -eq 0 ] || { echo "Ejecuta como root"; exit 1; }
+falla() { echo "ERROR: $*" >&2; exit 1; }
+
+[ "$(id -u)" -eq 0 ] || falla "Ejecuta como root"
 . /etc/os-release
-case "$ID" in ubuntu|debian) ;; *) echo "Pensado para Ubuntu/Debian"; exit 1;; esac
+case "$ID" in ubuntu|debian) ;; *) falla "Pensado para Ubuntu/Debian";; esac
 
 apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl wget iproute2 procps
+DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl wget iproute2 procps tar gzip
 
-mkdir -p "$BASE" /etc/vpnpack
+mkdir -p "$BASE" "$BASE/src" /etc/vpnpack
 # Si los archivos vienen junto al instalador (ZIP/local), se usan esos;
 # si no, se descargan del repo.
 DIR="$(cd "$(dirname "$0")" && pwd)"
-for f in vpnpack/vpnpack vpnpack/wsproxy vpnpack/meek vpnpack/h2 vpnpack/xless vpnpack/wgws vpnpack/tcp vpnpack/udp vpnpack/dns vpnpack/checkuser vpnpack/limitar.sh; do
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+es_elf() {
+    [ -s "$1" ] || return 1
+    [ "$(dd if="$1" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]
+}
+
+# Archivos de texto: panel y limitar.sh (local o del repo).
+for f in vpnpack/vpnpack vpnpack/limitar.sh; do
     destino="$BASE/$(basename "$f")"
     if [ -f "$DIR/$f" ]; then
         cp "$DIR/$f" "$destino"
     else
-        curl -fsSL "$REPO_URL/$f" -o "$destino"
+        curl -fsSL "$REPO_URL/$f" -o "$destino" \
+            || falla "No se pudo descargar $f desde $REPO_URL"
     fi
+    [ -s "$destino" ] || falla "$f quedo vacio; revisa tu conexion y reintenta"
+    bash -n "$destino" || falla "$f no paso la revision de sintaxis (bash -n)"
 done
-chmod +x "$BASE/vpnpack" "$BASE/wsproxy" "$BASE/meek" "$BASE/h2" "$BASE/xless" "$BASE/wgws" "$BASE/tcp" "$BASE/udp" "$BASE/dns" "$BASE/checkuser" "$BASE/limitar.sh"
+chmod +x "$BASE/vpnpack" "$BASE/limitar.sh"
+
+go_version_ok() {
+    # $1 = ruta del binario go; ok si es >= $GO_MIN_MAYOR.$GO_MIN_MENOR
+    local v mayor menor
+    [ -x "$1" ] || return 1
+    v="$("$1" version 2>/dev/null | sed -n 's/.*go\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')"
+    [ -n "$v" ] || return 1
+    mayor="${v%% *}"; menor="${v##* }"
+    [ "$mayor" -gt "$GO_MIN_MAYOR" ] && return 0
+    [ "$mayor" -eq "$GO_MIN_MAYOR" ] && [ "$menor" -ge "$GO_MIN_MENOR" ]
+}
+
+GO_BIN=""
+asegurar_go() {
+    [ -n "$GO_BIN" ] && return 0
+    if command -v go >/dev/null 2>&1 && go_version_ok "$(command -v go)"; then
+        GO_BIN="$(command -v go)"
+        return 0
+    fi
+    if go_version_ok /usr/local/go/bin/go; then
+        GO_BIN="/usr/local/go/bin/go"
+        return 0
+    fi
+    local arch sha tarball
+    case "$(uname -m)" in
+        x86_64|amd64)  arch="amd64"; sha="$GO_SHA256_AMD64" ;;
+        aarch64|arm64) arch="arm64"; sha="$GO_SHA256_ARM64" ;;
+        *) falla "Arquitectura $(uname -m) no soportada para descargar Go; instala Go >= $GO_MIN_MAYOR.$GO_MIN_MENOR a mano y reintenta" ;;
+    esac
+    tarball="go$GO_VERSION.linux-$arch.tar.gz"
+    echo "Descargando Go $GO_VERSION oficial ($arch) para compilar los binarios..."
+    curl -fsSL "https://go.dev/dl/$tarball" -o "$TMP/$tarball" \
+        || falla "No se pudo descargar Go desde https://go.dev/dl/$tarball"
+    echo "$sha  $TMP/$tarball" | sha256sum -c - >/dev/null 2>&1 \
+        || falla "El tarball de Go no paso la verificacion SHA-256; no se instalo nada de Go"
+    rm -rf /usr/local/go
+    tar -C /usr/local -xzf "$TMP/$tarball" \
+        || falla "No se pudo descomprimir Go en /usr/local"
+    go_version_ok /usr/local/go/bin/go \
+        || falla "Go quedo instalado pero no responde como se espera (/usr/local/go/bin/go version)"
+    GO_BIN="/usr/local/go/bin/go"
+    echo "Go listo: $("$GO_BIN" version)"
+}
+
+# Compila $1 (nombre) desde su .go local o descargado, y deja el
+# binario verificado en $BASE/$1. Falla con mensaje claro si algo sale mal.
+compilar_binario() {
+    local nombre="$1" fuente="$TMP/$1.go" salida="$TMP/$1.nuevo"
+    if [ -f "$DIR/vpnpack/$nombre.go" ]; then
+        cp "$DIR/vpnpack/$nombre.go" "$fuente"
+    else
+        curl -fsSL "$REPO_URL/vpnpack/$nombre.go" -o "$fuente" \
+            || falla "No se pudo descargar el fuente $nombre.go desde $REPO_URL"
+    fi
+    [ -s "$fuente" ] || falla "El fuente $nombre.go quedo vacio"
+    grep -q '^package main' "$fuente" \
+        || falla "$nombre.go no parece codigo Go valido (falta 'package main')"
+    cp "$fuente" "$BASE/src/$nombre.go"
+    asegurar_go
+    echo "Compilando $nombre..."
+    if ! (cd "$TMP" && CGO_ENABLED=0 GOPROXY=off GOTOOLCHAIN=local \
+            "$GO_BIN" build -trimpath -ldflags="-s -w" -o "$salida" "$nombre.go"); then
+        falla "Fallo la compilacion de $nombre (revisa el error de Go arriba)"
+    fi
+    es_elf "$salida" || falla "El binario compilado $nombre no es un ELF valido"
+    chmod +x "$salida"
+    install -m 755 "$salida" "$BASE/$nombre"
+    echo "  $nombre OK"
+}
+
+for nombre in $BINARIOS; do
+    if es_elf "$DIR/vpnpack/$nombre"; then
+        # Viene junto al instalador (ZIP/local): se usa tal cual.
+        install -m 755 "$DIR/vpnpack/$nombre" "$BASE/$nombre"
+        [ -f "$DIR/vpnpack/$nombre.go" ] && cp "$DIR/vpnpack/$nombre.go" "$BASE/src/$nombre.go"
+        echo "$nombre: binario local verificado, sin compilar"
+    else
+        compilar_binario "$nombre"
+    fi
+    es_elf "$BASE/$nombre" && [ -x "$BASE/$nombre" ] \
+        || falla "$nombre no quedo instalado como binario ejecutable en $BASE"
+done
+
 install -m 755 "$BASE/vpnpack" /usr/local/bin/vpnpack
 touch /etc/vpnpack/usuarios.db /etc/vpnpack/xless.db /etc/vpnpack/wgws-peers.db
 chmod 600 /etc/vpnpack/xless.db /etc/vpnpack/wgws-peers.db
