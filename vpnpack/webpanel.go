@@ -2,7 +2,9 @@
 //
 // HTTPS con certificado autofirmado generado en $CONF, login de
 // administrador con hash PBKDF2-HMAC-SHA256 (nunca texto plano),
-// sesion con cookie HttpOnly/SameSite=Strict y CSRF en cada
+// sesion persistente (hash del token en webpanel.sessions, 600,
+// sobrevive reinicios del servicio) con cookie
+// HttpOnly/SameSite=Strict y CSRF en cada
 // formulario. Reutiliza las bases y formatos del panel terminal
 // (usuarios.db, v2ray.db, xless.db, wgws-peers.db y los .conf/
 // .nginx de cada protocolo) sin duplicar formatos. La instalacion
@@ -324,7 +326,12 @@ func guardarAdmin(conf, usuario, clave string) error {
 	linea := fmt.Sprintf("%s:%s:%s:%d\n", usuario,
 		base64.StdEncoding.EncodeToString(sal),
 		base64.StdEncoding.EncodeToString(hash), pbkdf2Iter)
-	return escribirAtomico(filepath.Join(conf, "webpanel.admin"), linea, 0o600)
+	if err := escribirAtomico(filepath.Join(conf, "webpanel.admin"), linea, 0o600); err != nil {
+		return err
+	}
+	// Cambiar la clave corta las sesiones abiertas.
+	os.Remove(filepath.Join(conf, "webpanel.sessions"))
+	return nil
 }
 
 func verificarAdmin(conf, usuario, clave string) bool {
@@ -486,8 +493,87 @@ type servidor struct {
 }
 
 func nuevoServidor(cfg *config) *servidor {
-	return &servidor{cfg: cfg, sesiones: map[string]*sesion{},
+	s := &servidor{cfg: cfg, sesiones: map[string]*sesion{},
 		intentos: map[string]*intento{}, trabajos: map[string]*trabajo{}}
+	s.cargarSesiones()
+	return s
+}
+
+// Sesiones persistentes: en disco solo el hash SHA-256 del token
+// de la cookie (nunca el token), usuario, CSRF y vencimiento.
+// Archivo 600 en conf; sobrevive reinicios por actualizacion.
+func hashTokenSesion(token string) string {
+	suma := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(suma[:])
+}
+
+func (s *servidor) sesionesRuta() string { return s.cfg.path("webpanel.sessions") }
+
+func (s *servidor) cargarSesiones() {
+	ahora := time.Now()
+	cambio := false
+	for _, linea := range lineasDB(s.sesionesRuta()) {
+		partes := strings.Split(linea, ":")
+		if len(partes) != 4 {
+			cambio = true
+			continue
+		}
+		unix, err := strconv.ParseInt(partes[3], 10, 64)
+		if err != nil || len(partes[0]) != 64 || partes[1] == "" || partes[2] == "" {
+			cambio = true
+			continue
+		}
+		expira := time.Unix(unix, 0)
+		if ahora.After(expira) {
+			cambio = true
+			continue
+		}
+		s.sesiones[partes[0]] = &sesion{usuario: partes[1], csrf: partes[2], expira: expira}
+	}
+	if cambio {
+		s.mu.Lock()
+		s.guardarSesionesLocked()
+		s.mu.Unlock()
+	}
+}
+
+// guardarSesionesLocked escribe el archivo; el llamador tiene s.mu.
+func (s *servidor) guardarSesionesLocked() {
+	ahora := time.Now()
+	var lineas []string
+	for hash, ses := range s.sesiones {
+		if ahora.After(ses.expira) {
+			delete(s.sesiones, hash)
+			continue
+		}
+		lineas = append(lineas, fmt.Sprintf("%s:%s:%s:%d", hash, ses.usuario, ses.csrf, ses.expira.Unix()))
+	}
+	sort.Strings(lineas)
+	contenido := ""
+	if len(lineas) > 0 {
+		contenido = strings.Join(lineas, "\n") + "\n"
+	}
+	if err := escribirAtomico(s.sesionesRuta(), contenido, 0o600); err != nil {
+		log.Printf("no se pudieron guardar las sesiones: %v", err)
+	}
+}
+
+func (s *servidor) crearSesion(usuario string) (string, *sesion) {
+	token := tokenAleatorio(32)
+	ses := &sesion{usuario: usuario, csrf: tokenAleatorio(24),
+		expira: time.Now().Add(12 * time.Hour)}
+	s.mu.Lock()
+	s.sesiones[hashTokenSesion(token)] = ses
+	s.guardarSesionesLocked()
+	s.mu.Unlock()
+	return token, ses
+}
+
+func (s *servidor) borrarSesion(token string) {
+	s.mu.Lock()
+	delete(s.sesiones, hashTokenSesion(token))
+	s.guardarSesionesLocked()
+	s.mu.Unlock()
 }
 
 func (s *servidor) ipPublica() string {
@@ -528,9 +614,14 @@ func (s *servidor) sesionDe(r *http.Request) *sesion {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ses := s.sesiones[c.Value]
-	if ses == nil || time.Now().After(ses.expira) {
-		delete(s.sesiones, c.Value)
+	hash := hashTokenSesion(c.Value)
+	ses := s.sesiones[hash]
+	if ses == nil {
+		return nil
+	}
+	if time.Now().After(ses.expira) {
+		delete(s.sesiones, hash)
+		s.guardarSesionesLocked()
 		return nil
 	}
 	return ses
@@ -959,11 +1050,7 @@ func (s *servidor) hLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.loginOK(ip)
-		token := tokenAleatorio(32)
-		s.mu.Lock()
-		s.sesiones[token] = &sesion{usuario: usuario, csrf: tokenAleatorio(24),
-			expira: time.Now().Add(12 * time.Hour)}
-		s.mu.Unlock()
+		token, _ := s.crearSesion(usuario)
 		http.SetCookie(w, &http.Cookie{Name: "vpnpack_web", Value: token, Path: "/",
 			HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode,
 			MaxAge: 12 * 3600})
@@ -992,9 +1079,7 @@ func (s *servidor) hLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c, err := r.Cookie("vpnpack_web"); err == nil {
-		s.mu.Lock()
-		delete(s.sesiones, c.Value)
-		s.mu.Unlock()
+		s.borrarSesion(c.Value)
 	}
 	http.SetCookie(w, &http.Cookie{Name: "vpnpack_web", Value: "", Path: "/",
 		HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})

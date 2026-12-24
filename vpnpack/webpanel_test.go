@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -357,4 +358,182 @@ func TestDesinstalarProtocolo(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("la accion desinstalar no llego al script")
+}
+
+// Frente 443: tarjeta en Protocolos con puerto, SNI/Host libres y
+// pin visible con copiar (solo el pin sale del binario, nada mas),
+// fila en Estado y enlaces V2Ray por el frente con pcs.
+func TestFrente443(t *testing.T) {
+	s, ts, conf := servidorPrueba(t)
+	pin := strings.Repeat("ab", 32)
+	os.WriteFile(filepath.Join(conf, "frente.conf"), []byte("443 1\n"), 0o600)
+	s.cfg.Base = conf
+	falso := filepath.Join(conf, "frente")
+	script := "#!/bin/bash\n[ \"$1\" = pin ] && echo \"pin: " + pin + " token-que-no-debe-salir\"\n"
+	if err := os.WriteFile(falso, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// El runner de prueba finge los comandos del sistema; el
+	// binario frente falso si se ejecuta de verdad.
+	runnerFalso := s.cfg.runner
+	s.cfg.runner = func(stdin, name string, args ...string) (string, error) {
+		if name == falso {
+			return execRunner(stdin, name, args...)
+		}
+		return runnerFalso(stdin, name, args...)
+	}
+	if got := s.frentePin(); got != pin {
+		t.Fatalf("frentePin = %q", got)
+	}
+	c, cookie, _ := login(t, ts)
+	_, cuerpo := get(t, c, ts, "/protocolos", cookie)
+	for _, esperado := range []string{
+		"Frente 443", "Puerto: <b>443</b>", "SNI/Host libres",
+		"Pin del certificado (SHA-256)", pin, "Copiar",
+		`name="proto" value="frente"`,
+		"value=\"instalar\">Instalar</button>",
+		"value=\"desactivar\">Desactivar</button>",
+		"return confirm('Desinstalar Frente 443?",
+	} {
+		if !strings.Contains(cuerpo, esperado) {
+			t.Fatalf("/protocolos no muestra %q", esperado)
+		}
+	}
+	if strings.Contains(cuerpo, "token-que-no-debe-salir") {
+		t.Fatal("salio algo mas que el pin del binario frente")
+	}
+	// Fila en Estado.
+	_, cuerpo = get(t, c, ts, "/", cookie)
+	if !strings.Contains(cuerpo, "Frente 443") ||
+		!strings.Contains(cuerpo, "pin en Protocolos") {
+		t.Fatal("dashboard sin fila Frente 443")
+	}
+	// Sin login no se ve el pin.
+	_, cuerpo = get(t, c, ts, "/protocolos", "")
+	if strings.Contains(cuerpo, pin) {
+		t.Fatal("pin visible sin login")
+	}
+	// Enlaces V2Ray con el frente activo: TLS 443 + pcs.
+	vless := s.v2rayEnlace("ana", "uuid-ana", "vless")
+	for _, esperado := range []string{"@203.0.113.10:443?", "security=tls",
+		"alpn=http%2F1.1", "pcs=" + pin} {
+		if !strings.Contains(vless, esperado) {
+			t.Fatalf("vless por frente sin %q: %s", esperado, vless)
+		}
+	}
+	vmess := s.v2rayEnlace("ana", "uuid-ana", "vmess")
+	crudo, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(vmess, "vmess://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, esperado := range []string{`"port":"443"`, `"tls":"tls"`,
+		`"pcs":"` + pin + `"`} {
+		if !strings.Contains(string(crudo), esperado) {
+			t.Fatalf("vmess por frente sin %q: %s", esperado, crudo)
+		}
+	}
+	// Frente desactivado: enlace como antes, sin pcs.
+	os.WriteFile(filepath.Join(conf, "frente.conf"), []byte("443 0\n"), 0o600)
+	if vless := s.v2rayEnlace("ana", "uuid-ana", "vless"); strings.Contains(vless, "pcs=") {
+		t.Fatalf("vless sin frente lleva pcs: %s", vless)
+	}
+}
+
+// Instalar el frente manda frente-instalar al script sin
+// respuestas; desactivar/desinstalar usan el mecanismo generico.
+func TestFrenteAcciones(t *testing.T) {
+	s, ts, conf := servidorPrueba(t)
+	var frente protocolo
+	for _, p := range s.protocolos() {
+		if p.ID == "frente" {
+			frente = p
+		}
+	}
+	if frente.Unidad != "vpnpack-frente" || frente.Conf != "frente.conf" ||
+		frente.ActivoIdx != 1 || frente.Secreto != "" {
+		t.Fatalf("frente mal definido: %+v", frente)
+	}
+	r := httptest.NewRequest("POST", "/protocolos", strings.NewReader(""))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.ParseForm()
+	if arg, stdin, err := respuestasAccion(frente, "instalar", r); err != nil || arg != "" || stdin != "" {
+		t.Fatalf("frente instalar: arg=%q stdin=%q err=%v", arg, stdin, err)
+	}
+	if _, stdin, err := respuestasAccion(frente, "desinstalar", r); err != nil || stdin != "s\n" {
+		t.Fatalf("frente desinstalar: stdin=%q err=%v", stdin, err)
+	}
+	registro := filepath.Join(conf, "accion.log")
+	falso := filepath.Join(conf, "vpnpack-falso")
+	script := "#!/bin/bash\nprintf '%s|%s' \"$*\" \"$(cat)\" > " + registro + "\n"
+	if err := os.WriteFile(falso, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.PanelBin = falso
+	c, cookie, csrf := login(t, ts)
+	// Rotar no existe para el frente: no llega al script.
+	estado, _ := post(t, c, ts, "/protocolos", cookie, url.Values{
+		"csrf": {csrf}, "proto": {"frente"}, "accion": {"rotar"}})
+	if estado != http.StatusSeeOther || leerArchivo(registro) != "" {
+		t.Fatalf("frente rotar no rechazado: %d", estado)
+	}
+	estado, _ = post(t, c, ts, "/protocolos", cookie, url.Values{
+		"csrf": {csrf}, "proto": {"frente"}, "accion": {"instalar"}})
+	if estado != http.StatusSeeOther {
+		t.Fatalf("frente instalar: estado %d", estado)
+	}
+	for i := 0; i < 100; i++ {
+		if datos := leerArchivo(registro); datos != "" {
+			if !strings.HasPrefix(datos, "--accion frente-instalar|") {
+				t.Fatalf("accion registrada inesperada: %q", datos)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("la accion frente-instalar no llego al script")
+}
+
+func TestSesionSobreviveReinicio(t *testing.T) {
+	s, ts, conf := servidorPrueba(t)
+	_, cookie, csrf := login(t, ts)
+	// En disco: 600, hash y nunca el token en claro.
+	ruta := filepath.Join(conf, "webpanel.sessions")
+	info, err := os.Stat(ruta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("permisos sesiones: %o", info.Mode().Perm())
+	}
+	if strings.Contains(leerArchivo(ruta), cookie) {
+		t.Fatal("token de sesion en claro en disco")
+	}
+	// Reinicio del servicio: servidor nuevo con la misma conf.
+	s2 := nuevoServidor(s.cfg)
+	req := httptest.NewRequest("GET", "/", nil)
+	req.AddCookie(&http.Cookie{Name: "vpnpack_web", Value: cookie})
+	ses := s2.sesionDe(req)
+	if ses == nil {
+		t.Fatal("la sesion no sobrevivio al reinicio")
+	}
+	if ses.csrf != csrf {
+		t.Fatal("el CSRF cambio tras reinicio")
+	}
+	// Logout tambien persiste.
+	s2.borrarSesion(cookie)
+	s3 := nuevoServidor(s.cfg)
+	if s3.sesionDe(req) != nil {
+		t.Fatal("logout no persistio")
+	}
+	// Cambiar la clave corta sesiones abiertas.
+	token, _ := s3.crearSesion("admin")
+	req2 := httptest.NewRequest("GET", "/", nil)
+	req2.AddCookie(&http.Cookie{Name: "vpnpack_web", Value: token})
+	if err := guardarAdmin(conf, "admin", "otra-clave-segura-456"); err != nil {
+		t.Fatal(err)
+	}
+	s4 := nuevoServidor(s.cfg)
+	if s4.sesionDe(req2) != nil {
+		t.Fatal("cambiar clave no corto la sesion")
+	}
 }
