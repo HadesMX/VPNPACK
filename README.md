@@ -37,8 +37,9 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   dominio con registro NS; comparte el puerto 53 con XDNS, no pueden
   estar activos a la vez).
 - **Herramientas**: puertos/firewall, prueba de velocidad, fail2ban,
-  script desde el repo y desinstalar el panel (no borra protocolos
-  ni usuarios).
+  bot de Telegram, banner SSH, CheckUser (vigencia de usuarios para
+  la app, ver abajo), actualizar el script desde el repo y
+  desinstalar el panel (no borra protocolos ni usuarios).
 
 ## Archivos
 
@@ -123,6 +124,29 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   cachee ni filtre TXT. En la app es un modo con campos
   dominio/contrasena (y el resolver que elija el cliente). SlowDNS
   tambien usaria el puerto 53: no pueden estar activos a la vez.
+- `vpnpack/checkuser` — binario Go estatico del servidor CheckUser
+  (fuente `vpnpack/checkuser.go`, solo stdlib). HTTPS directo en el
+  puerto **8443** (contrato fijo), sin Nginx, con certificado
+  autofirmado generado al arrancar (la app debe aceptarlo, como
+  `curl -k`) y SNI/Host libres (acepta cualquiera). Contrato:
+  `POST /checkUser` con JSON `{"username":"..."}` o
+  `GET /checkUser?username=...` responde
+  `{"exists":bool,"username":"...","expiry":"YYYY-MM-DD"|null,"days_remaining":int|null,"active":bool}`
+  (`days_remaining` negativo si ya vencio, 0 el dia del vencimiento
+  aun activo; `expiry`/`days_remaining` null si no vence o no
+  consta). Lee `/etc/vpnpack/usuarios.db` (`usuario:limite:vence`)
+  en cada peticion y usa `chage -l` como respaldo si el usuario no
+  esta en la DB o no tiene fecha en ella; nunca expone contrasenas
+  ni tokens. Limite de 30 peticiones/minuto por IP, timeouts
+  cortos, cuerpo acotado, ruta/metodo malos 404 generico, usuario
+  invalido 400 generico y registro solo con conteos (sin usuario
+  ni IP). En el panel: Herramientas → CheckUser →
+  instalar/desactivar/ver datos (servicio systemd
+  `vpnpack-checkuser`, firewall 8443/tcp, idempotente con
+  reversion si no arranca; si otro servicio ya usa el 8443 —p. ej.
+  el sitio TLS propio de MEEKTLS/XH2— no se instala, y si CheckUser
+  esta activo ese sitio se mueve a 8444). Recuerda abrir tambien
+  8443/tcp en el firewall del proveedor (AWS, etc.).
 - `vpnpack/limitar.sh` — limitador de conexiones/vencimientos.
 - Datos en el VPS: `/etc/vpnpack/` (usuarios.db, certificados, clientes).
 
@@ -133,10 +157,13 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
 - **No probado todavia en un VPS real ni en el telefono**: sintaxis
   revisada y, para XUDP, XDNS y XH2, pruebas locales del contrato con
   cliente propio (`go test udp.go udp_test.go`,
-  `go test dns.go dns_test.go` y `go test h2.go h2_test.go` en
+  `go test dns.go dns_test.go`, `go test h2.go h2_test.go` y
+  `go test checkuser.go checkuser_test.go` en
   `vpnpack/`; el entorno de desarrollo bloquea las respuestas UDP por
   socket, asi que esas pruebas llaman directo al manejador, y la de
   XH2 usa un cliente HTTP/2 real contra el servidor TLS local, sin
-  Nginx de por medio: el paso por `grpcs` de Nginx queda sin probar).
+  Nginx de por medio: el paso por `grpcs` de Nginx queda sin probar;
+  CheckUser ademas se probo local en HTTPS con `curl -k`, usuario
+  existente y no existente).
   Antes de usarlo en produccion, probarlo en una maquina de prueba
   y abrir los puertos en el firewall del proveedor (AWS, etc.).

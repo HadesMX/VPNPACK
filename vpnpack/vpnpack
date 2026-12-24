@@ -56,6 +56,12 @@ UDP_PUERTOS_DEFECTO="443"
 DNS_NOMBRE="XDNS"
 DNS_CONF="$CONF/dns.conf"
 DNS_PASS="$CONF/dns.pass"
+# CheckUser propio: HTTPS directo en 8443 (contrato fijo con la
+# app), certificado autofirmado al arrancar, SNI/Host libres.
+# Lee $DB (usuario:limite:vence) y chage como respaldo; sin
+# contrasenas ni tokens. Registro: $CHECKUSER_CONF -> "8443 activo"
+CHECKUSER_CONF="$CONF/checkuser.conf"
+CHECKUSER_PUERTO=8443
 REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"  
 VERSION="1.0"
 
@@ -246,7 +252,8 @@ estado() {
     celda_udp; echo
     celda_dns
     celda_servicio "SlowDNS" "" "dnstt" "53"; echo
-    celda_servicio "Fail2ban" "fail2ban" "fail2ban" ""; echo
+    celda_servicio "Fail2ban" "fail2ban" "fail2ban" ""
+    celda_servicio "CheckUser" "vpnpack-checkuser" "checkuser" "8443"; echo
 }
 
 barra() { # porcentaje -> barra de 20 bloques █░
@@ -1421,6 +1428,12 @@ EOF
     if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
         propio=8444
     fi
+    # CheckUser ocupa el 8443 (contrato fijo): el sitio TLS
+    # propio se mueve a 8444 si CheckUser esta activo.
+    if [ "$propio" = "8443" ] && [ -f "$CHECKUSER_CONF" ] \
+       && grep -q "^8443 1$" "$CHECKUSER_CONF" 2>/dev/null; then
+        propio=8444
+    fi
     echo "$propio"
 }
 
@@ -2000,6 +2013,12 @@ EOF
         if [ "$propio" = "8443" ]; then propio=8444; else propio=8443; fi
     fi
     if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
+        propio=8444
+    fi
+    # CheckUser ocupa el 8443 (contrato fijo): el sitio TLS
+    # propio se mueve a 8444 si CheckUser esta activo.
+    if [ "$propio" = "8443" ] && [ -f "$CHECKUSER_CONF" ] \
+       && grep -q "^8443 1$" "$CHECKUSER_CONF" 2>/dev/null; then
         propio=8444
     fi
     echo "$propio"
@@ -4228,6 +4247,197 @@ herramienta_banner() {
     done
 }
 
+# ---------------- CheckUser ----------------
+# HTTPS directo en 8443, sin Nginx: certificado autofirmado
+# generado al arrancar, SNI/Host libres. La app consulta
+# POST /checkUser {"username":"..."} (o GET ?username=) y
+# recibe exists/username/expiry/days_remaining/active. Lee
+# $DB (usuario:limite:vence) y chage como respaldo; no expone
+# contrasenas ni tokens. Limite por IP en el binario.
+checkuser_conf() {
+    local puerto="" activo=""
+    if [ -f "$CHECKUSER_CONF" ]; then
+        read -r puerto activo < "$CHECKUSER_CONF" 2>/dev/null
+    fi
+    case "$puerto" in ''|*[!0-9]*) puerto="$CHECKUSER_PUERTO" ;; esac
+    case "$activo" in 1) ;; *) activo=0 ;; esac
+    echo "$puerto $activo"
+}
+
+checkuser_activo() {
+    local puerto activo
+    read -r puerto activo <<EOF
+$(checkuser_conf)
+EOF
+    [ "$activo" = "1" ]
+}
+
+checkuser_mostrar_datos() {
+    echo
+    echo -e "${B}Datos para la app (CheckUser):${N}"
+    if checkuser_activo && systemctl is-active --quiet vpnpack-checkuser 2>/dev/null; then
+        echo "Estado: activado"
+    elif checkuser_activo; then
+        echo "Estado: activado en config, pero el servicio no corre (reinstala)"
+    else
+        echo "Estado: desactivado (usa Instalar/activar)"
+    fi
+    echo "URL: https://$(ip_publica):$CHECKUSER_PUERTO/checkUser"
+    echo "POST JSON: {\"username\":\"usuario\"}  o  GET ?username=usuario"
+    echo "SNI y Host libres (cualquiera). Certificado autofirmado:"
+    echo "la app debe aceptarlo, como curl -k."
+    echo "Responde exists, expiry, days_remaining y active."
+    echo "Sin contrasena ni token; limite de peticiones por IP."
+}
+
+checkuser_respaldo_guardar() { # directorio
+    mkdir -p "$1"
+    [ -f "$CHECKUSER_CONF" ] && cp -a "$CHECKUSER_CONF" "$1/checkuserconf"
+    [ -f /etc/systemd/system/vpnpack-checkuser.service ] \
+        && cp -a /etc/systemd/system/vpnpack-checkuser.service "$1/checkuserservice"
+    [ -f /usr/local/bin/vpnpack-checkuser ] \
+        && cp -a /usr/local/bin/vpnpack-checkuser "$1/checkuserbin"
+    return 0
+}
+
+checkuser_respaldo_restaurar() { # directorio
+    if [ -f "$1/checkuserconf" ]; then cp -a "$1/checkuserconf" "$CHECKUSER_CONF"; else rm -f "$CHECKUSER_CONF"; fi
+    if [ -f "$1/checkuserservice" ]; then
+        cp -a "$1/checkuserservice" /etc/systemd/system/vpnpack-checkuser.service
+    else
+        rm -f /etc/systemd/system/vpnpack-checkuser.service
+    fi
+    if [ -f "$1/checkuserbin" ]; then
+        cp -a "$1/checkuserbin" /usr/local/bin/vpnpack-checkuser
+    else
+        rm -f /usr/local/bin/vpnpack-checkuser
+    fi
+}
+
+# Revierte archivos y servicio a como estaban antes de instalar.
+# Usa CHECKUSER_ESTABA / CHECKUSER_HABILITADO del llamador.
+checkuser_revertir() { # directorio_respaldo
+    checkuser_respaldo_restaurar "$1"
+    systemctl daemon-reload 2>/dev/null
+    if [ "${CHECKUSER_HABILITADO:-0}" = "1" ]; then
+        systemctl enable vpnpack-checkuser >/dev/null 2>&1
+    else
+        systemctl disable vpnpack-checkuser >/dev/null 2>&1
+    fi
+    if [ "${CHECKUSER_ESTABA:-0}" = "1" ]; then
+        systemctl restart vpnpack-checkuser 2>/dev/null
+    else
+        systemctl stop vpnpack-checkuser 2>/dev/null
+    fi
+}
+
+checkuser_instalar() {
+    local respaldo ocupantes
+    echo -e "${B}CheckUser${N} (vigencia de usuarios para la app, HTTPS $CHECKUSER_PUERTO)"
+    echo "SNI/Host libres, certificado autofirmado, sin contrasenas."
+    if [ ! -x "$BASE/checkuser" ]; then
+        echo -e "${R}Falta $BASE/checkuser (binario Go); actualiza el script.${N}"
+        pausa; return
+    fi
+    # Si otro servicio ya escucha en 8443 (p. ej. el sitio TLS
+    # propio de MEEKTLS/XH2), no se toca nada.
+    ocupantes=$(puerto_ocupantes "$CHECKUSER_PUERTO")
+    if [ -n "$ocupantes" ] && echo "$ocupantes" | grep -qvE 'checkuser'; then
+        echo -e "${R}El puerto $CHECKUSER_PUERTO lo usa otro servicio; CheckUser no se instalo.${N}"
+        echo "Desactiva ese servicio o mueve su sitio TLS y reintenta."
+        pausa; return
+    fi
+
+    mkdir -p "$CONF"
+    touch "$DB"
+    respaldo=$(mktemp -d)
+    checkuser_respaldo_guardar "$respaldo"
+    CHECKUSER_ESTABA=0; CHECKUSER_HABILITADO=0
+    systemctl is-active --quiet vpnpack-checkuser 2>/dev/null && CHECKUSER_ESTABA=1
+    systemctl is-enabled --quiet vpnpack-checkuser 2>/dev/null && CHECKUSER_HABILITADO=1
+
+    echo "$CHECKUSER_PUERTO 1" > "$CHECKUSER_CONF"
+    install -m 755 "$BASE/checkuser" /usr/local/bin/vpnpack-checkuser
+    cat > /etc/systemd/system/vpnpack-checkuser.service <<EOF
+[Unit]
+Description=CheckUser (vigencia de usuarios, HTTPS $CHECKUSER_PUERTO)
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/vpnpack-checkuser --port $CHECKUSER_PUERTO --db $DB --rate-per-minute 30
+Restart=always
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable vpnpack-checkuser >/dev/null 2>&1
+    systemctl restart vpnpack-checkuser
+    sleep 1
+    if ! systemctl is-active --quiet vpnpack-checkuser \
+       || [ -z "$(puerto_ocupantes "$CHECKUSER_PUERTO")" ]; then
+        echo -e "${R}CheckUser no arranco; revirtiendo.${N}"
+        checkuser_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    abrir_puerto "$CHECKUSER_PUERTO/tcp"
+    rm -rf "$respaldo"
+    echo -e "${V}Listo: CheckUser en https://$(ip_publica):$CHECKUSER_PUERTO/checkUser${N}"
+    echo "Abre tambien el puerto $CHECKUSER_PUERTO/tcp en el firewall de tu"
+    echo "proveedor (AWS, etc.) si lo tiene cerrado."
+    checkuser_mostrar_datos
+    pausa
+}
+
+checkuser_desactivar() {
+    local respaldo
+    if ! checkuser_activo \
+       && ! systemctl is-active --quiet vpnpack-checkuser 2>/dev/null; then
+        echo -e "${A}CheckUser ya esta desactivado.${N}"; pausa; return
+    fi
+    respaldo=$(mktemp -d)
+    checkuser_respaldo_guardar "$respaldo"
+    CHECKUSER_ESTABA=0; CHECKUSER_HABILITADO=0
+    systemctl is-active --quiet vpnpack-checkuser 2>/dev/null && CHECKUSER_ESTABA=1
+    systemctl is-enabled --quiet vpnpack-checkuser 2>/dev/null && CHECKUSER_HABILITADO=1
+    echo "$CHECKUSER_PUERTO 0" > "$CHECKUSER_CONF"
+    systemctl disable --now vpnpack-checkuser 2>/dev/null
+    if systemctl is-active --quiet vpnpack-checkuser 2>/dev/null; then
+        echo -e "${R}No se pudo detener CheckUser; revirtiendo.${N}"
+        checkuser_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+    rm -rf "$respaldo"
+    echo -e "${A}CheckUser desactivado (config y binario guardados).${N}"
+    pausa
+}
+
+herramienta_checkuser() {
+    local op
+    while true; do
+        encabezado
+        printf " ${V}CheckUser${N}  ${G}HTTPS :%s · SNI/Host libres${N}\n" "$CHECKUSER_PUERTO"
+        echo "La app consulta la vigencia de un usuario sin contrasena."
+        if checkuser_activo; then
+            echo "Estado: activado en el puerto $CHECKUSER_PUERTO."
+        else
+            echo "Estado: desactivado."
+        fi
+        echo
+        opciones 1 "Instalar/activar"    2 "Desactivar"
+        opciones 3 "Ver datos"           0 "Volver"
+        echo
+        read -rp "► Elige una opción: " op
+        case "$op" in
+            1) checkuser_instalar ;;
+            2) checkuser_desactivar ;;
+            3) checkuser_mostrar_datos; pausa ;;
+            0) return ;;
+        esac
+    done
+}
+
 herramienta_actualizar() {
     echo "Descargando actualizacion desde $REPO_URL"
     if curl -fsSL "$REPO_URL/vpnpack/vpnpack" -o /tmp/vpnpack.nuevo \
@@ -4236,7 +4446,8 @@ herramienta_actualizar() {
        && curl -fsSL "$REPO_URL/vpnpack/h2" -o /tmp/h2.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/tcp" -o /tmp/tcp.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/udp" -o /tmp/udp.nuevo \
-       && curl -fsSL "$REPO_URL/vpnpack/dns" -o /tmp/dns.nuevo; then
+       && curl -fsSL "$REPO_URL/vpnpack/dns" -o /tmp/dns.nuevo \
+       && curl -fsSL "$REPO_URL/vpnpack/checkuser" -o /tmp/checkuser.nuevo; then
         install -m 755 /tmp/vpnpack.nuevo "/usr/local/bin/$COMANDO"
         mkdir -p "$BASE"
         install -m 755 /tmp/wsproxy.nuevo "$BASE/wsproxy"
@@ -4245,6 +4456,7 @@ herramienta_actualizar() {
         install -m 755 /tmp/tcp.nuevo "$BASE/tcp"
         install -m 755 /tmp/udp.nuevo "$BASE/udp"
         install -m 755 /tmp/dns.nuevo "$BASE/dns"
+        install -m 755 /tmp/checkuser.nuevo "$BASE/checkuser"
         if [ -e /usr/local/bin/vpnpack-wsproxy ]; then
             install -m 755 /tmp/wsproxy.nuevo /usr/local/bin/vpnpack-wsproxy
             systemctl is-active --quiet vpnpack-ws 2>/dev/null \
@@ -4275,6 +4487,11 @@ herramienta_actualizar() {
             systemctl is-active --quiet vpnpack-dns 2>/dev/null \
                 && systemctl restart vpnpack-dns
         fi
+        if [ -e /usr/local/bin/vpnpack-checkuser ]; then
+            install -m 755 /tmp/checkuser.nuevo /usr/local/bin/vpnpack-checkuser
+            systemctl is-active --quiet vpnpack-checkuser 2>/dev/null \
+                && systemctl restart vpnpack-checkuser
+        fi
         echo -e "${V}Actualizado. Vuelve a entrar con $COMANDO${N}"
     else
         echo -e "${R}No se pudo descargar la actualizacion.${N}"
@@ -4285,10 +4502,10 @@ herramienta_actualizar() {
 herramienta_desinstalar() {
     local r; read -rp "Quitar $MARCA? No borra protocolos ni usuarios. (s/n): " r
     [ "$r" = "s" ] || return
-    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-h2 vpnpack-tcp vpnpack-udp vpnpack-dns 2>/dev/null
+    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-h2 vpnpack-tcp vpnpack-udp vpnpack-dns vpnpack-checkuser 2>/dev/null
     rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO" "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
     nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
-    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-h2 /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns
+    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-h2 /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns /usr/local/bin/vpnpack-checkuser
     rm -f /etc/systemd/system/vpnpack-*.service /etc/systemd/system/vpnpack-*.timer
     systemctl daemon-reload
     echo -e "${V}Panel desinstalado. Datos en $CONF y $BASE quedan como respaldo.${N}"
@@ -4303,14 +4520,15 @@ menu_herramientas() {
         echo " 3) Fail2ban (proteccion SSH)"
         echo " 4) Bot de Telegram"
         echo " 5) Banner SSH"
-        echo " 6) Actualizar script"
-        echo " 7) Desinstalar panel"
+        echo " 6) CheckUser"
+        echo " 7) Actualizar script"
+        echo " 8) Desinstalar panel"
         echo " 0) Volver"
         read -rp "Opcion: " op
         case "$op" in
             1) herramienta_puertos;; 2) herramienta_speed;; 3) herramienta_fail2ban;;
-            4) herramienta_bot;; 5) herramienta_banner;;
-            6) herramienta_actualizar;; 7) herramienta_desinstalar;;
+            4) herramienta_bot;; 5) herramienta_banner;; 6) herramienta_checkuser;;
+            7) herramienta_actualizar;; 8) herramienta_desinstalar;;
             0) return;;
         esac
     done
@@ -4351,10 +4569,10 @@ menu_principal() {
     seccion "HERRAMIENTAS"
     opciones 18 "Puertos / firewall"    19 "Prueba de velocidad"
     opciones 20 "Fail2ban"              21 "Bot de Telegram"
-    opciones 22 "Banner SSH"
+    opciones 22 "Banner SSH"            23 "CheckUser"
 
     seccion "SISTEMA"
-    opciones 23 "Actualizar script"     24 "Desinstalar panel"
+    opciones 24 "Actualizar script"     25 "Desinstalar panel"
     opciones 0  "Salir"
     echo
 }
@@ -4374,8 +4592,8 @@ while true; do
         16) proto_dns;;           17) proto_slowdns;;
         18) herramienta_puertos;; 19) herramienta_speed;;
         20) herramienta_fail2ban;; 21) herramienta_bot;;
-        22) herramienta_banner;;
-        23) herramienta_actualizar;; 24) herramienta_desinstalar;;
+        22) herramienta_banner;; 23) herramienta_checkuser;;
+        24) herramienta_actualizar;; 25) herramienta_desinstalar;;
         0) exit 0;;
     esac
 done
