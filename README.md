@@ -88,6 +88,47 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   existen. Unica salvedad: si SSL+Nginx comparte el 443, el
   `ssl_preread` manda el SNI del dominio de V2Ray a Nginx y cualquier
   otro SNI a SSH por SSL.
+- `vpnpack/xless` — binario Go estatico del servidor XLESS
+  (fuente `vpnpack/xless.go`, solo stdlib; diseno propio tipo
+  VLESS, sin codigo de V2Fly). Dos transportes con el mismo
+  protocolo crudo: websocket tras Nginx por ruta propia
+  (defecto `/xless`; escucha solo en 127.0.0.1:10006 en HTTP,
+  handshake websocket manual, frames binarios enmascarados del
+  cliente y sin mascara del servidor, fragmentacion,
+  ping/pong y close; ruta mala o sin upgrade, 404 generico) y
+  TCP+TLS directo en puerto configurable (defecto 8446,
+  0 = apagado, certificado autofirmado al arrancar, SNI
+  libre). Cabecera del cliente: magic `XL1`, version 1, UUID
+  16B, comando (1=TCP, 2=UDP), tipo de direccion (1=IPv4,
+  2=dominio con longitud 1B, 3=IPv6), direccion y puerto 2B
+  BE (en UDP la inicial puede ser 0.0.0.0:0). Valida el UUID
+  contra `/etc/vpnpack/xless.db` (`nombre:uuid:vence`, 600,
+  leido en cada conexion, vencidos rechazados) y responde
+  1 byte (0=OK ya conectado, 1=fallo y cierra); luego relevo
+  TCP crudo o tramas UDP `[longitud total 2B BE][tipo]
+  [direccion][puerto 2B][payload]` con la direccion de origen
+  en las respuestas, un socket UDP por sesion. Destinos
+  privados/loopback rechazados salvo `--allow-private 1` de
+  pruebas, limites global/por IP (`X-Real-IP` tras Nginx),
+  timeouts de handshake y registro solo con conteos. Tras
+  Nginx por el 443: con V2Ray+TLS va en el sitio del dominio,
+  con MEEKTLS/XH2 en su sitio TLS propio compartido y si no en
+  sitio TLS propio con certificado autofirmado y
+  `server_name _` (SNI y Host libres), conviviendo con
+  SSL/V2Ray/WebSocket/MEEKTLS/XH2 por SNI/ruta; ademas la ruta
+  va en los sitios en claro de V2Ray y WebSocket cuando ya
+  existen. Unica salvedad: si SSL+Nginx comparte el 443, el
+  `ssl_preread` manda el SNI del dominio de V2Ray a Nginx y
+  cualquier otro SNI a SSH por SSL. En el panel: Protocolos →
+  XLESS → crear/borrar/listar/renovar/ver enlace/eliminar
+  vencidos, instalar/activar, desactivar y ruta/puerto TLS
+  (servicio systemd `vpnpack-xless`, idempotente con reversion
+  si `nginx -t` o el arranque fallan; firewall solo para el
+  puerto TLS directo si esta activo). Enlace:
+  `xless://<uuid>@<host>:443?ruta=%2Fxless&tls=1&sni=<dominio o vacio>&host=&tipo=ws#<nombre>`
+  (host = dominio de V2Ray si hay, si no la IP publica; el
+  puerto es el publico de la ruta, 443 salvo sitio propio en
+  otro puerto).
 - `vpnpack/tcp` — binario Go estatico del servidor XTCP (TCP crudo propio)
   (fuente `vpnpack/tcp.go`, solo stdlib; escucha directo en el puerto
   publicos, defecto 8080 y 90, sin Nginx; contrasena en `/etc/vpnpack/tcp.pass`
@@ -155,15 +196,19 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
 - Todo con `apt-get` y systemd; el WebSocket es binario Go, sin Python.
 - Idempotente: reinstalar un protocolo no rompe lo demas; la config
 - **No probado todavia en un VPS real ni en el telefono**: sintaxis
-  revisada y, para XUDP, XDNS y XH2, pruebas locales del contrato con
-  cliente propio (`go test udp.go udp_test.go`,
-  `go test dns.go dns_test.go`, `go test h2.go h2_test.go` y
+  revisada y, para XUDP, XDNS, XH2 y XLESS, pruebas locales del
+  contrato con cliente propio (`go test udp.go udp_test.go`,
+  `go test dns.go dns_test.go`, `go test h2.go h2_test.go`,
+  `go test xless.go xless_test.go` y
   `go test checkuser.go checkuser_test.go` en
   `vpnpack/`; el entorno de desarrollo bloquea las respuestas UDP por
   socket, asi que esas pruebas llaman directo al manejador, y la de
   XH2 usa un cliente HTTP/2 real contra el servidor TLS local, sin
   Nginx de por medio: el paso por `grpcs` de Nginx queda sin probar;
   CheckUser ademas se probo local en HTTPS con `curl -k`, usuario
-  existente y no existente).
+  existente y no existente; XLESS se probo local con cliente
+  websocket manual y TLS directo contra eco TCP, UUID
+  bueno/malo/vencido, ruta mala 404 y UDP con socket falso de
+  eco: el paso por Nginx y el telefono quedan sin probar).
   Antes de usarlo en produccion, probarlo en una maquina de prueba
   y abrir los puertos en el firewall del proveedor (AWS, etc.).

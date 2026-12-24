@@ -33,6 +33,14 @@ H2_TOKEN="$CONF/h2.token"
 XH2_PEM="$CONF/xh2.pem"
 XH2_SITIO="/etc/nginx/sites-available/vpnpack-xh2"
 XH2_ACTIVO_SITIO="/etc/nginx/sites-enabled/vpnpack-xh2"
+# XLESS (tipo VLESS propio): websocket tras Nginx por ruta
+# propia + TLS directo opcional con SNI libre; usuarios UUID
+# con vencimiento en $XLESS_DB (nombre:uuid:vence).
+XLESS_CONF="$CONF/xless.nginx"
+XLESS_DB="$CONF/xless.db"
+XLESS_PEM="$CONF/xless.pem"
+XLESS_SITIO="/etc/nginx/sites-available/vpnpack-xless"
+XLESS_ACTIVO_SITIO="/etc/nginx/sites-enabled/vpnpack-xless"
 # XTCP (TCP crudo propio): sin SNI/Host/payload, solo contrasena.
 # Escucha directo en sus puertos publicos (defecto 8080 y 90), sin Nginx.
 # Nombre visible facil de cambiar: TCP_NOMBRE (el binario, el
@@ -207,6 +215,20 @@ celda_xh2() {
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "XH2" "$texto_puerto"
 }
 
+# XLESS va tras Nginx (websocket) con TLS directo opcional:
+# ON si el servidor y Nginx estan activos; puerto = el publico
+# por donde entra la ruta websocket.
+celda_xless() {
+    local puerto="" estado="OFF" color="$R" texto_puerto="—"
+    puerto=$(xless_puerto_publico 2>/dev/null)
+    case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
+    if systemctl is-active --quiet vpnpack-xless 2>/dev/null \
+       && systemctl is-active --quiet nginx 2>/dev/null; then
+        estado="ON"; color="$V"; texto_puerto=":$puerto"
+    fi
+    printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "XLESS" "$texto_puerto"
+}
+
 # XTCP escucha directo en sus puertos publicos (sin Nginx): ON si
 # su servicio esta activo; puertos = los guardados.
 celda_tcp() {
@@ -248,11 +270,12 @@ estado() {
     celda_v2ray; echo
     celda_meektls
     celda_xh2; echo
-    celda_tcp
-    celda_udp; echo
-    celda_dns
-    celda_servicio "SlowDNS" "" "dnstt" "53"; echo
-    celda_servicio "Fail2ban" "fail2ban" "fail2ban" ""
+    celda_xless
+    celda_tcp; echo
+    celda_udp
+    celda_dns; echo
+    celda_servicio "SlowDNS" "" "dnstt" "53"
+    celda_servicio "Fail2ban" "fail2ban" "fail2ban" ""; echo
     celda_servicio "CheckUser" "vpnpack-checkuser" "checkuser" "8443"; echo
 }
 
@@ -560,6 +583,8 @@ ssl_respaldo_guardar() { # directorio
     [ -e "$MEEKTLS_ACTIVO_SITIO" ] && touch "$1/meektlsactivo"
     [ -f "$XH2_SITIO" ] && cp -a "$XH2_SITIO" "$1/xh2sitio"
     [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
+    [ -f "$XLESS_SITIO" ] && cp -a "$XLESS_SITIO" "$1/xlesssitio"
+    [ -e "$XLESS_ACTIVO_SITIO" ] && touch "$1/xlessactivo"
     return 0
 }
 
@@ -595,6 +620,13 @@ ssl_respaldo_restaurar() { # directorio
         else rm -f "$XH2_ACTIVO_SITIO"; fi
     else
         rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/xlesssitio" ]; then
+        cp -a "$1/xlesssitio" "$XLESS_SITIO"
+        if [ -e "$1/xlessactivo" ]; then ln -sf "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO";
+        else rm -f "$XLESS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
     fi
 }
 
@@ -959,6 +991,7 @@ server {
 
 $(ws_location)
 $(xh2_location)
+$(xless_location)
 
     location / {
         return 404;
@@ -1060,6 +1093,8 @@ ws_respaldo_guardar() { # directorio
     [ -e "$MEEKTLS_ACTIVO_SITIO" ] && touch "$1/meektlsactivo"
     [ -f "$XH2_SITIO" ] && cp -a "$XH2_SITIO" "$1/xh2sitio"
     [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
+    [ -f "$XLESS_SITIO" ] && cp -a "$XLESS_SITIO" "$1/xlesssitio"
+    [ -e "$XLESS_ACTIVO_SITIO" ] && touch "$1/xlessactivo"
     return 0
 }
 
@@ -1099,6 +1134,13 @@ ws_respaldo_restaurar() { # directorio
     else
         rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
     fi
+    if [ -f "$1/xlesssitio" ]; then
+        cp -a "$1/xlesssitio" "$XLESS_SITIO"
+        if [ -e "$1/xlessactivo" ]; then ln -sf "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO";
+        else rm -f "$XLESS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
+    fi
 }
 
 # Revierte archivos y servicios. Usa WS_ESTABA / WS_NGINX_ESTABA.
@@ -1136,7 +1178,8 @@ EOF
     if ! echo "$ruta" | grep -qE '^/[A-Za-z0-9._~/-]+$' \
        || [ "$ruta" = "/" ] || [ "$ruta" = "/vless" ] \
        || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(meektls_ruta)" ] \
-       || [ "$ruta" = "$(xh2_ruta)" ]; then
+       || [ "$ruta" = "$(xh2_ruta)" ] \
+       || [ "$ruta" = "$(xless_ruta)" ]; then
         echo -e "${R}Ruta invalida o reservada.${N}"; pausa; return
     fi
     # Puerto del sitio propio sin TLS, solo si hace falta sitio.
@@ -1183,6 +1226,16 @@ EOF
                 echo -e "${A}El puerto $propio lo usa XH2 (TLS); elige otro.${N}"
                 defecto="$propio"; continue
             fi
+            if xless_necesita_sitio_propio \
+               && [ "$propio" = "$(xless_puerto_propio)" ]; then
+                echo -e "${A}El puerto $propio lo usa XLESS (TLS); elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            if xless_activo && [ "$(xless_puerto_tls)" -gt 0 ] \
+               && [ "$propio" = "$(xless_puerto_tls)" ]; then
+                echo -e "${A}El puerto $propio lo usa el TLS directo de XLESS; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
             ocupantes=$(puerto_ocupantes "$propio")
             if [ -n "$ocupantes" ] \
                && echo "$ocupantes" | grep -qv nginx; then
@@ -1208,12 +1261,14 @@ EOF
     ocupantes=$(puerto_ocupantes "$interno")
     if [ "$interno" = "$(meektls_conf | cut -d' ' -f2)" ] \
        || [ "$interno" = "$(xh2_conf | cut -d' ' -f2)" ] \
+       || [ "$interno" = "$(xless_conf | cut -d' ' -f2)" ] \
        || { [ -n "$ocupantes" ] \
             && echo "$ocupantes" | grep -qvE 'wsproxy'; }; then
         interno=10003
         while [ -n "$(puerto_ocupantes "$interno")" ] \
               || [ "$interno" = "$(meektls_conf | cut -d' ' -f2)" ] \
-              || [ "$interno" = "$(xh2_conf | cut -d' ' -f2)" ]; do
+              || [ "$interno" = "$(xh2_conf | cut -d' ' -f2)" ] \
+              || [ "$interno" = "$(xless_conf | cut -d' ' -f2)" ]; do
             interno=$((interno + 1))
         done
     fi
@@ -1434,6 +1489,19 @@ EOF
        && grep -q "^8443 1$" "$CHECKUSER_CONF" 2>/dev/null; then
         propio=8444
     fi
+    # El TLS directo de XLESS tampoco se pisa.
+    if xless_activo && [ "$(xless_puerto_tls)" -gt 0 ] \
+       && [ "$propio" = "$(xless_puerto_tls)" ]; then
+        if [ "$propio" = "8443" ] || [ "$propio" = "8444" ]; then
+            propio=8445
+        else
+            propio=8443
+            if [ -f "$CHECKUSER_CONF" ] \
+               && grep -q "^8443 1$" "$CHECKUSER_CONF" 2>/dev/null; then
+                propio=8444
+            fi
+        fi
+    fi
     echo "$propio"
 }
 
@@ -1530,6 +1598,7 @@ server {
 
 $(meektls_location)
 $(xh2_location)
+$(xless_location)
 
     location / {
         return 404;
@@ -1637,6 +1706,8 @@ meektls_respaldo_guardar() { # directorio
         && cp -a /etc/systemd/system/vpnpack-meektls.service "$1/meektlsservice"
     [ -f "$XH2_SITIO" ] && cp -a "$XH2_SITIO" "$1/xh2sitio"
     [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
+    [ -f "$XLESS_SITIO" ] && cp -a "$XLESS_SITIO" "$1/xlesssitio"
+    [ -e "$XLESS_ACTIVO_SITIO" ] && touch "$1/xlessactivo"
     return 0
 }
 
@@ -1669,6 +1740,13 @@ meektls_respaldo_restaurar() { # directorio
     else
         rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
     fi
+    if [ -f "$1/xlesssitio" ]; then
+        cp -a "$1/xlesssitio" "$XLESS_SITIO"
+        if [ -e "$1/xlessactivo" ]; then ln -sf "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO";
+        else rm -f "$XLESS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
+    fi
 }
 
 # Revierte archivos y servicios. Usa MEEKTLS_ESTABA / MEEKTLS_NGINX_ESTABA.
@@ -1690,7 +1768,7 @@ meektls_revertir() { # directorio_respaldo
 
 meektls_instalar() {
     local ruta0 interno0 activo0 propio0 ruta interno propio respaldo
-    local ocupantes defecto vp vd vt ws_interno xh2_interno pv pm
+    local ocupantes defecto vp vd vt ws_interno xh2_interno xless_interno pv pm
     read -r ruta0 interno0 activo0 propio0 <<EOF
 $(meektls_conf)
 EOF
@@ -1708,7 +1786,8 @@ EOF
     if ! echo "$ruta" | grep -qE '^/[A-Za-z0-9._~/-]+$' \
        || [ "$ruta" = "/" ] || [ "$ruta" = "/vless" ] \
        || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(ws_ruta)" ] \
-       || [ "$ruta" = "$(xh2_ruta)" ]; then
+       || [ "$ruta" = "$(xh2_ruta)" ] \
+       || [ "$ruta" = "$(xless_ruta)" ]; then
         echo -e "${R}Ruta invalida o reservada.${N}"; pausa; return
     fi
     # Puerto del sitio TLS propio, solo si hace falta sitio.
@@ -1741,6 +1820,11 @@ EOF
                 echo -e "${A}El puerto $propio lo usa WebSocket en claro; elige otro.${N}"
                 defecto="$propio"; continue
             fi
+            if xless_activo && [ "$(xless_puerto_tls)" -gt 0 ] \
+               && [ "$propio" = "$(xless_puerto_tls)" ]; then
+                echo -e "${A}El puerto $propio lo usa el TLS directo de XLESS; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
             if [ -e "$NGINX_ACTIVO" ] && [ "$propio" = "$vp" ]; then
                 echo -e "${A}El puerto $propio lo usa V2Ray en claro; elige otro.${N}"
                 defecto="$propio"; continue
@@ -1768,12 +1852,14 @@ EOF
     # servidor); sin pisar los internos de WebSocket, XH2 ni Xray.
     ws_interno=$(ws_conf | cut -d' ' -f2)
     xh2_interno=$(xh2_conf | cut -d' ' -f2)
+    xless_interno=$(xless_conf | cut -d' ' -f2)
     read -r pv pm <<EOF
 $(xray_puertos)
 EOF
     interno="$interno0"
     ocupantes=$(puerto_ocupantes "$interno")
     if [ "$interno" = "$ws_interno" ] || [ "$interno" = "$xh2_interno" ] \
+       || [ "$interno" = "$xless_interno" ] \
        || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ] \
        || { [ -n "$ocupantes" ] \
             && echo "$ocupantes" | grep -qvE 'meektls'; }; then
@@ -1781,6 +1867,7 @@ EOF
         while [ -n "$(puerto_ocupantes "$interno")" ] \
               || [ "$interno" = "$ws_interno" ] \
               || [ "$interno" = "$xh2_interno" ] \
+              || [ "$interno" = "$xless_interno" ] \
               || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ]; do
             interno=$((interno + 1))
         done
@@ -2021,6 +2108,19 @@ EOF
        && grep -q "^8443 1$" "$CHECKUSER_CONF" 2>/dev/null; then
         propio=8444
     fi
+    # El TLS directo de XLESS tampoco se pisa.
+    if xless_activo && [ "$(xless_puerto_tls)" -gt 0 ] \
+       && [ "$propio" = "$(xless_puerto_tls)" ]; then
+        if [ "$propio" = "8443" ] || [ "$propio" = "8444" ]; then
+            propio=8445
+        else
+            propio=8443
+            if [ -f "$CHECKUSER_CONF" ] \
+               && grep -q "^8443 1$" "$CHECKUSER_CONF" 2>/dev/null; then
+                propio=8444
+            fi
+        fi
+    fi
     echo "$propio"
 }
 
@@ -2137,6 +2237,7 @@ server {
 
 $(xh2_location)
 $(meektls_location)
+$(xless_location)
     location / {
         return 404;
     }
@@ -2148,21 +2249,29 @@ EOF
     nginx -t >/dev/null 2>&1
 }
 
-# Sitio TLS propio compartido de MEEKTLS y XH2: solo puede
-# haber un default_server por puerto, asi que se escribe uno
-# solo (el de MEEKTLS si esta activo, si no el de XH2) con las
-# rutas de ambos, y se retira el otro. Valida con nginx -t al
-# final, ya con los archivos ordenados. No recarga Nginx.
+# Sitio TLS propio compartido de MEEKTLS, XH2 y XLESS: solo
+# puede haber un default_server por puerto, asi que se escribe
+# uno solo (el de MEEKTLS si esta activo, si no el de XH2 y si
+# no el de XLESS) con las rutas de todos, y se retiran los
+# demas. Valida con nginx -t al final, ya con los archivos
+# ordenados. No recarga Nginx.
 sitios_tls_propios_escribir() {
     if meektls_necesita_sitio_propio; then
-        rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+        rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO" \
+              "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
         meektls_sitio_propio_escribir sin-test || return 1
     elif xh2_necesita_sitio_propio; then
-        rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
+        rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" \
+              "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
         xh2_sitio_propio_escribir sin-test || return 1
-    else
+    elif xless_necesita_sitio_propio; then
         rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" \
               "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+        xless_sitio_propio_escribir sin-test || return 1
+    else
+        rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" \
+              "$XH2_SITIO" "$XH2_ACTIVO_SITIO" \
+              "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
     fi
     command -v nginx >/dev/null 2>&1 || return 0
     nginx -t >/dev/null 2>&1
@@ -2269,6 +2378,8 @@ xh2_respaldo_guardar() { # directorio
     [ -f "$XH2_CONF" ] && cp -a "$XH2_CONF" "$1/xh2conf"
     [ -f "$XH2_SITIO" ] && cp -a "$XH2_SITIO" "$1/xh2sitio"
     [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
+    [ -f "$XLESS_SITIO" ] && cp -a "$XLESS_SITIO" "$1/xlesssitio"
+    [ -e "$XLESS_ACTIVO_SITIO" ] && touch "$1/xlessactivo"
     [ -f "$MEEKTLS_SITIO" ] && cp -a "$MEEKTLS_SITIO" "$1/meektlssitio"
     [ -e "$MEEKTLS_ACTIVO_SITIO" ] && touch "$1/meektlsactivo"
     [ -f "$WS_SITIO" ] && cp -a "$WS_SITIO" "$1/wssitio"
@@ -2289,6 +2400,13 @@ xh2_respaldo_restaurar() { # directorio
         else rm -f "$XH2_ACTIVO_SITIO"; fi
     else
         rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/xlesssitio" ]; then
+        cp -a "$1/xlesssitio" "$XLESS_SITIO"
+        if [ -e "$1/xlessactivo" ]; then ln -sf "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO";
+        else rm -f "$XLESS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
     fi
     if [ -f "$1/meektlssitio" ]; then
         cp -a "$1/meektlssitio" "$MEEKTLS_SITIO"
@@ -2338,7 +2456,7 @@ xh2_revertir() { # directorio_respaldo
 
 xh2_instalar() {
     local ruta0 interno0 activo0 propio0 ruta interno propio respaldo
-    local ocupantes defecto vp vd vt ws_interno meek_interno pv pm
+    local ocupantes defecto vp vd vt ws_interno meek_interno xless_interno pv pm
     read -r ruta0 interno0 activo0 propio0 <<EOF
 $(xh2_conf)
 EOF
@@ -2357,7 +2475,8 @@ EOF
     if ! echo "$ruta" | grep -qE '^/[A-Za-z0-9._~/-]+$' \
        || [ "$ruta" = "/" ] || [ "$ruta" = "/vless" ] \
        || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(ws_ruta)" ] \
-       || [ "$ruta" = "$(meektls_ruta)" ]; then
+       || [ "$ruta" = "$(meektls_ruta)" ] \
+       || [ "$ruta" = "$(xless_ruta)" ]; then
         echo -e "${R}Ruta invalida o reservada.${N}"; pausa; return
     fi
     # Puerto del sitio TLS propio, solo si hace falta sitio.
@@ -2394,6 +2513,11 @@ EOF
                 echo -e "${A}El puerto $propio lo usa WebSocket en claro; elige otro.${N}"
                 defecto="$propio"; continue
             fi
+            if xless_activo && [ "$(xless_puerto_tls)" -gt 0 ] \
+               && [ "$propio" = "$(xless_puerto_tls)" ]; then
+                echo -e "${A}El puerto $propio lo usa el TLS directo de XLESS; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
             if [ -e "$NGINX_ACTIVO" ] && [ "$propio" = "$vp" ]; then
                 echo -e "${A}El puerto $propio lo usa V2Ray en claro; elige otro.${N}"
                 defecto="$propio"; continue
@@ -2422,12 +2546,14 @@ EOF
     # ni los de Xray.
     ws_interno=$(ws_conf | cut -d' ' -f2)
     meek_interno=$(meektls_conf | cut -d' ' -f2)
+    xless_interno=$(xless_conf | cut -d' ' -f2)
     read -r pv pm <<EOF
 $(xray_puertos)
 EOF
     interno="$interno0"
     ocupantes=$(puerto_ocupantes "$interno")
     if [ "$interno" = "$ws_interno" ] || [ "$interno" = "$meek_interno" ] \
+       || [ "$interno" = "$xless_interno" ] \
        || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ] \
        || { [ -n "$ocupantes" ] \
             && echo "$ocupantes" | grep -qvE 'vpnpack-h2'; }; then
@@ -2435,6 +2561,7 @@ EOF
         while [ -n "$(puerto_ocupantes "$interno")" ] \
               || [ "$interno" = "$ws_interno" ] \
               || [ "$interno" = "$meek_interno" ] \
+              || [ "$interno" = "$xless_interno" ] \
               || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ]; do
             interno=$((interno + 1))
         done
@@ -2580,6 +2707,792 @@ proto_xh2() {
             4) xh2_rotar_token ;;
             5) xh2_mostrar_datos; pausa ;;
             0) return ;;
+        esac
+    done
+}
+
+# ---------------- XLESS (tipo VLESS, diseno propio) ----------------
+# Tunel por usuario UUID con vencimiento, TCP y UDP. Dos
+# transportes con el mismo protocolo crudo:
+#  - WebSocket tras Nginx por ruta propia (defecto /xless): el
+#    binario escucha SOLO en 127.0.0.1 (interno, defecto 10006)
+#    y Nginx es la puerta publica. Con V2Ray+TLS la ruta va en
+#    el sitio del dominio (en el 443 conviven SSL por SNI,
+#    V2Ray, WebSocket, MEEKTLS, XH2 y XLESS separados por
+#    SNI/ruta); con MEEKTLS/XH2 va en su sitio TLS propio
+#    compartido; si no, sitio TLS propio con certificado
+#    autofirmado y server_name _ (cualquier SNI y Host). Ademas
+#    la ruta va en los sitios en claro que ya existan (V2Ray
+#    sin TLS y WebSocket), donde entra sin TLS.
+#  - TCP+TLS directo en su puerto (defecto 8446, 0 = apagado),
+#    certificado autofirmado al arrancar y SNI libre.
+# Usuarios en $XLESS_DB (nombre:uuid:vence, 600): el servidor
+# lo lee en cada conexion, asi crear/borrar/renovar surte
+# efecto sin reiniciar (las conexiones ya abiertas no se cortan).
+# Registro guardado: $XLESS_CONF -> "ruta interno activo propio tls"
+# (propio = puerto del sitio TLS propio, 0 = va en otro sitio;
+#  tls = puerto TLS directo, 0 = apagado)
+xless_conf() {
+    local ruta="" interno="" activo="" propio="" tls=""
+    if [ -f "$XLESS_CONF" ]; then
+        read -r ruta interno activo propio tls < "$XLESS_CONF" 2>/dev/null
+    fi
+    case "$ruta" in /*) ;; *) ruta="/xless" ;; esac
+    case "$interno" in ''|*[!0-9]*) interno=10006 ;; esac
+    case "$activo" in 1) ;; *) activo=0 ;; esac
+    case "$propio" in ''|*[!0-9]*) propio=0 ;; esac
+    case "$tls" in ''|*[!0-9]*) tls=8446 ;; esac
+    echo "$ruta $interno $activo $propio $tls"
+}
+
+xless_activo() {
+    local ruta interno activo propio tls
+    read -r ruta interno activo propio tls <<EOF
+$(xless_conf)
+EOF
+    [ "$activo" = "1" ]
+}
+
+xless_ruta() {
+    local ruta interno activo propio tls
+    read -r ruta interno activo propio tls <<EOF
+$(xless_conf)
+EOF
+    echo "$ruta"
+}
+
+xless_puerto_tls() {
+    local ruta interno activo propio tls
+    read -r ruta interno activo propio tls <<EOF
+$(xless_conf)
+EOF
+    echo "$tls"
+}
+
+# Puerto del sitio TLS propio segun el estado actual. Se mueve
+# solo si su puerto lo tomo el stream SSL, el sitio en claro de
+# WebSocket o de V2Ray, CheckUser (8443 fijo) o el TLS directo
+# de XLESS.
+xless_puerto_propio() {
+    local ruta interno activo propio tls vp vd vt
+    read -r ruta interno activo propio tls <<EOF
+$(xless_conf)
+EOF
+    [ "$propio" -gt 0 ] || propio=443
+    if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
+        propio=8443
+    fi
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if [ "$vt" != "1" ] && [ "$propio" = "$vp" ]; then
+            propio=8443
+        fi
+    fi
+    if ws_necesita_sitio_propio && [ "$propio" = "$(ws_puerto_propio)" ]; then
+        if [ "$propio" = "8443" ]; then propio=8444; else propio=8443; fi
+    fi
+    if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
+        propio=8444
+    fi
+    if [ "$propio" = "8443" ] && checkuser_activo; then
+        propio=8444
+    fi
+    if [ "$tls" -gt 0 ] && [ "$propio" = "$tls" ]; then
+        if [ "$propio" = "8443" ] || [ "$propio" = "8444" ]; then
+            propio=8445
+        else
+            propio=8443
+            checkuser_activo && propio=8444
+        fi
+    fi
+    echo "$propio"
+}
+
+# 0 si hace falta sitio TLS propio: sobra cuando la ruta ya
+# entra por el sitio TLS de V2Ray o por el sitio TLS propio
+# compartido de MEEKTLS/XH2 (que tambien lleva esta ruta).
+xless_necesita_sitio_propio() {
+    local vp vd vt
+    xless_activo || return 1
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        [ "$vt" = "1" ] && return 1
+    fi
+    meektls_activo && return 1
+    xh2_activo && return 1
+    return 0
+}
+
+# Puerto publico principal por donde entra la ruta websocket
+# (para estado y enlace).
+xless_puerto_publico() {
+    local vp vd vt
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if [ "$vt" = "1" ]; then
+            case "$vp" in ''|*[!0-9]*) ;; *) echo "$vp"; return ;; esac
+        fi
+    fi
+    if meektls_activo; then
+        meektls_puerto_publico
+        return
+    fi
+    if xh2_activo; then
+        xh2_puerto_publico
+        return
+    fi
+    # Sitio TLS propio (tambien si aun esta desactivado: el
+    # enlace apunta al 443/sitio propio, no al sitio en claro).
+    xless_puerto_propio
+}
+
+# Bloque location de la ruta para meter en un sitio Nginx.
+# Vacio si XLESS esta desactivado. Upgrade websocket tal cual
+# y X-Real-IP para los limites por IP del binario.
+xless_location() {
+    local ruta interno activo propio tls
+    read -r ruta interno activo propio tls <<EOF
+$(xless_conf)
+EOF
+    [ "$activo" = "1" ] || return 0
+    cat <<EOF
+    location = $ruta {
+        proxy_pass http://127.0.0.1:$interno;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        client_max_body_size 0;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+EOF
+}
+
+# Certificado autofirmado del sitio TLS propio (SNI libre).
+xless_cert_asegurar() {
+    mkdir -p "$CONF"
+    if [ ! -f "$XLESS_PEM" ]; then
+        command -v openssl >/dev/null 2>&1 || return 1
+        openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+            -keyout "$XLESS_PEM" -out "$XLESS_PEM" \
+            -subj "/CN=$MARCA" 2>/dev/null || return 1
+    fi
+    chmod 600 "$XLESS_PEM"
+}
+
+# Escribe o retira el sitio TLS propio segun el estado.
+# server_name _ + default_server + http2: cualquier SNI y
+# cualquier Host entran. No recarga Nginx; con "sin-test" no
+# valida (lo hace sitios_tls_propios_escribir).
+xless_sitio_propio_escribir() {
+    local propio
+    if ! xless_necesita_sitio_propio; then
+        rm -f "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
+        return 0
+    fi
+    xless_cert_asegurar || return 1
+    propio=$(xless_puerto_propio)
+    mkdir -p "$(dirname "$XLESS_SITIO")" "$(dirname "$XLESS_ACTIVO_SITIO")"
+    cat > "$XLESS_SITIO.tmp" <<EOF
+# $MARCA - XLESS detras de Nginx (TLS, SNI y Host libres)
+server {
+    listen $propio ssl http2 default_server;
+    server_name _;
+    ssl_certificate $XLESS_PEM;
+    ssl_certificate_key $XLESS_PEM;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+$(xless_location)
+$(meektls_location)
+$(xh2_location)
+    location / {
+        return 404;
+    }
+}
+EOF
+    mv "$XLESS_SITIO.tmp" "$XLESS_SITIO"
+    ln -sf "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
+    [ "${1:-}" = "sin-test" ] && return 0
+    nginx -t >/dev/null 2>&1
+}
+
+# Aplica la ruta en Nginx: sitio de V2Ray (si existe), sitio en
+# claro de WebSocket, sitio TLS propio compartido y stream
+# SSL; valida con nginx -t. No recarga.
+xless_nginx_aplicar() {
+    local vp vd vt
+    if [ -e "$NGINX_ACTIVO" ] && [ -f "$NGINXV" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        nginx_v2ray_escribir "$vp" "$vd" "$vt" || return 1
+    fi
+    ws_sitio_propio_escribir || return 1
+    sitios_tls_propios_escribir || return 1
+    ssl_stream_escribir
+    nginx -t >/dev/null 2>&1
+}
+
+# Explica por donde entra la ruta segun el estado actual, con
+# la salvedad de convivencia del 443 (ssl_preread por SNI).
+xless_explicar_entrada() {
+    local vp vd vt ruta tls
+    ruta=$(xless_ruta)
+    tls=$(xless_puerto_tls)
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if [ "$vt" = "1" ] && [ "$vd" != "-" ]; then
+            echo "Entrada websocket: Nginx :$vp con TLS (dominio $vd), ruta $ruta."
+            echo "SNI y Host libres: pon el que quieras (IP o dominio,"
+            echo "tambien Cloudflare); el servidor no exige ninguno."
+            if ssl_activo && [ "$(ssl_puerto_publico)" = "$vp" ]; then
+                echo "Ojo, convivencia en el :$vp: el SNI $vd entra a Nginx"
+                echo "(V2Ray, WebSocket, MEEKTLS, XH2 y XLESS) y cualquier"
+                echo "otro SNI va a SSH por SSL. En ese puerto usa SNI $vd;"
+                echo "el Host sigue siendo libre."
+            fi
+        elif meektls_activo; then
+            echo "Entrada websocket: Nginx :$(meektls_puerto_publico) con TLS"
+            echo "(sitio propio de MEEKTLS, certificado autofirmado,"
+            echo "server_name _), ruta $ruta. SNI y Host libres."
+        elif xh2_activo; then
+            echo "Entrada websocket: Nginx :$(xh2_puerto_publico) con TLS"
+            echo "(sitio propio de XH2, certificado autofirmado,"
+            echo "server_name _), ruta $ruta. SNI y Host libres."
+        else
+            echo "Entrada websocket: Nginx :$(xless_puerto_propio) con TLS"
+            echo "(certificado autofirmado, server_name _), ruta $ruta."
+            echo "SNI y Host libres: pon el que quieras (IP o dominio,"
+            echo "tambien Cloudflare); el servidor acepta cualquiera."
+        fi
+        if [ "$vt" != "1" ]; then
+            echo "Tambien entra en claro por el sitio de V2Ray en :$vp,"
+            echo "misma ruta (sin TLS)."
+        fi
+    elif meektls_activo; then
+        echo "Entrada websocket: Nginx :$(meektls_puerto_publico) con TLS"
+        echo "(sitio propio de MEEKTLS, server_name _), ruta $ruta."
+        echo "SNI y Host libres."
+    elif xh2_activo; then
+        echo "Entrada websocket: Nginx :$(xh2_puerto_publico) con TLS"
+        echo "(sitio propio de XH2, server_name _), ruta $ruta."
+        echo "SNI y Host libres."
+    else
+        echo "Entrada websocket: Nginx :$(xless_puerto_propio) con TLS"
+        echo "(certificado autofirmado, server_name _), ruta $ruta."
+        echo "SNI y Host libres: pon el que quieras (IP o dominio,"
+        echo "tambien Cloudflare); el servidor acepta cualquiera."
+        if ssl_activo; then
+            echo "El :$(ssl_puerto_publico) lo usa SSH por SSL (ahi el SNI libre"
+            echo "va a SSH); por eso XLESS tiene su propio puerto TLS."
+        fi
+    fi
+    if ws_necesita_sitio_propio; then
+        echo "Tambien entra en claro por el sitio de WebSocket en"
+        echo ":$(ws_puerto_propio), misma ruta (sin TLS)."
+    fi
+    if [ "$tls" -gt 0 ]; then
+        echo "Ademas, TLS directo en el puerto $tls (sin Nginx, SNI libre,"
+        echo "certificado autofirmado): en la app, tipo tls y ese puerto."
+    else
+        echo "TLS directo apagado (solo websocket tras Nginx)."
+    fi
+}
+
+# Enlace para la app: host = dominio de V2Ray si hay, si no la
+# IP publica; puerto = el publico de la ruta websocket.
+xless_enlace() { # nombre uuid
+    local nombre="$1" uuid="$2"
+    local puerto dominio tls host sni="" ruta ruta_enc
+    read -r puerto dominio tls <<EOF
+$(nginx_v2ray_conf)
+EOF
+    if [ "$dominio" != "-" ]; then
+        host="$dominio"
+        [ "$tls" = "1" ] && sni="$dominio"
+    else
+        host=$(ip_publica)
+    fi
+    ruta=$(xless_ruta)
+    ruta_enc=$(echo "$ruta" | sed 's|/|%2F|g')
+    echo "xless://$uuid@$host:$(xless_puerto_publico)?ruta=$ruta_enc&tls=1&sni=$sni&host=&tipo=ws#$nombre"
+}
+
+xless_buscar() { # nombre -> linea del registro o vacio
+    mkdir -p "$CONF"; touch "$XLESS_DB"; chmod 600 "$XLESS_DB"
+    grep "^$1:" "$XLESS_DB" 2>/dev/null | head -1
+}
+
+xless_guardar() { # nombre uuid vence
+    mkdir -p "$CONF"; touch "$XLESS_DB"
+    grep -v "^$1:" "$XLESS_DB" > "$XLESS_DB.tmp" 2>/dev/null
+    mv "$XLESS_DB.tmp" "$XLESS_DB"
+    echo "$1:$2:$3" >> "$XLESS_DB"
+    chmod 600 "$XLESS_DB"
+}
+
+xless_crear() {
+    local nombre dias uuid vence
+    read -rp "Nombre del usuario: " nombre
+    if ! echo "$nombre" | grep -qE '^[A-Za-z0-9_.-]+$'; then
+        echo -e "${R}Nombre invalido (letras, numeros, _ . -).${N}"; pausa; return
+    fi
+    if [ -n "$(xless_buscar "$nombre")" ]; then
+        echo -e "${R}Ya existe ese usuario.${N}"; pausa; return
+    fi
+    read -rp "Dias de vigencia [30]: " dias; dias="${dias:-30}"
+    case "$dias" in ''|*[!0-9]*|0) echo -e "${R}Dias invalidos.${N}"; pausa; return ;; esac
+    uuid=$(cat /proc/sys/kernel/random/uuid)
+    vence=$(date -d "+$dias days" +%F)
+    xless_guardar "$nombre" "$uuid" "$vence"
+    echo -e "${V}Creado:${N} $nombre  vence $vence"
+    echo "Enlace:"
+    xless_enlace "$nombre" "$uuid"
+    xless_activo || echo -e "${A}XLESS esta desactivado: usa Instalar/activar.${N}"
+    pausa
+}
+
+xless_borrar() {
+    local nombre
+    read -rp "Usuario a borrar: " nombre
+    if [ -z "$(xless_buscar "$nombre")" ]; then
+        echo -e "${R}No existe.${N}"; pausa; return
+    fi
+    grep -v "^$nombre:" "$XLESS_DB" > "$XLESS_DB.tmp" 2>/dev/null
+    mv "$XLESS_DB.tmp" "$XLESS_DB"; chmod 600 "$XLESS_DB"
+    echo -e "${V}Borrado $nombre${N} (las conexiones ya abiertas no se cortan)"
+    pausa
+}
+
+xless_listar() {
+    local nombre uuid vence hoy estado
+    hoy=$(date +%F)
+    mkdir -p "$CONF"; touch "$XLESS_DB"; chmod 600 "$XLESS_DB"
+    printf "${B}%-16s %-12s %-10s %s${N}\n" "Usuario" "Vence" "UUID" "Estado"
+    while IFS=: read -r nombre uuid vence; do
+        [ -n "$nombre" ] || continue
+        if [ "$vence" \> "$hoy" ] || [ "$vence" = "$hoy" ]; then estado="vigente"; else estado="vencido"; fi
+        printf "%-16s %-12s %-10s %s\n" "$nombre" "$vence" "$(echo "$uuid" | cut -c1-8)" "$estado"
+    done < "$XLESS_DB"
+    pausa
+}
+
+xless_renovar() {
+    local nombre dias linea uuid vence base hoy nuevo
+    read -rp "Usuario: " nombre
+    linea=$(xless_buscar "$nombre")
+    if [ -z "$linea" ]; then echo -e "${R}No existe.${N}"; pausa; return; fi
+    uuid=$(echo "$linea" | cut -d: -f2)
+    vence=$(echo "$linea" | cut -d: -f3)
+    read -rp "Dias a extender [30]: " dias; dias="${dias:-30}"
+    case "$dias" in ''|*[!0-9]*|0) echo -e "${R}Dias invalidos.${N}"; pausa; return ;; esac
+    hoy=$(date +%F)
+    if [ "$vence" \> "$hoy" ]; then base="$vence"; else base="$hoy"; fi
+    nuevo=$(date -d "$base +$dias days" +%F)
+    xless_guardar "$nombre" "$uuid" "$nuevo"
+    echo -e "${V}Renovado:${N} $nombre vence $nuevo"
+    pausa
+}
+
+xless_ver_enlace() {
+    local nombre linea uuid vence
+    read -rp "Usuario: " nombre
+    linea=$(xless_buscar "$nombre")
+    if [ -z "$linea" ]; then echo -e "${R}No existe.${N}"; pausa; return; fi
+    uuid=$(echo "$linea" | cut -d: -f2)
+    vence=$(echo "$linea" | cut -d: -f3)
+    echo "$nombre  vence $vence"
+    xless_enlace "$nombre" "$uuid"
+    pausa
+}
+
+xless_limpiar_vencidos() {
+    local nombre uuid vence hoy n=0
+    hoy=$(date +%F)
+    mkdir -p "$CONF"; touch "$XLESS_DB"
+    : > "$XLESS_DB.tmp"
+    while IFS=: read -r nombre uuid vence; do
+        [ -n "$nombre" ] || continue
+        if [ "$vence" \> "$hoy" ] || [ "$vence" = "$hoy" ]; then
+            echo "$nombre:$uuid:$vence" >> "$XLESS_DB.tmp"
+        else
+            echo "Eliminado vencido: $nombre"; n=$((n + 1))
+        fi
+    done < "$XLESS_DB"
+    mv "$XLESS_DB.tmp" "$XLESS_DB"; chmod 600 "$XLESS_DB"
+    echo -e "${V}Listo, $n vencido(s) eliminado(s).${N}"; pausa
+}
+
+xless_respaldo_guardar() { # directorio
+    mkdir -p "$1"
+    [ -f "$XLESS_CONF" ] && cp -a "$XLESS_CONF" "$1/xlessconf"
+    [ -f "$XLESS_SITIO" ] && cp -a "$XLESS_SITIO" "$1/xlesssitio"
+    [ -e "$XLESS_ACTIVO_SITIO" ] && touch "$1/xlessactivo"
+    [ -f "$MEEKTLS_SITIO" ] && cp -a "$MEEKTLS_SITIO" "$1/meektlssitio"
+    [ -e "$MEEKTLS_ACTIVO_SITIO" ] && touch "$1/meektlsactivo"
+    [ -f "$XH2_SITIO" ] && cp -a "$XH2_SITIO" "$1/xh2sitio"
+    [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
+    [ -f "$WS_SITIO" ] && cp -a "$WS_SITIO" "$1/wssitio"
+    [ -e "$WS_ACTIVO_SITIO" ] && touch "$1/wsactivo"
+    [ -f "$NGINX_SITIO" ] && cp -a "$NGINX_SITIO" "$1/v2sitio"
+    [ -e "$NGINX_ACTIVO" ] && touch "$1/v2activo"
+    [ -f "$SSL_STREAM" ] && cp -a "$SSL_STREAM" "$1/stream"
+    [ -f /etc/systemd/system/vpnpack-xless.service ] \
+        && cp -a /etc/systemd/system/vpnpack-xless.service "$1/xlessservice"
+    return 0
+}
+
+xless_respaldo_restaurar() { # directorio
+    if [ -f "$1/xlessconf" ]; then cp -a "$1/xlessconf" "$XLESS_CONF"; else rm -f "$XLESS_CONF"; fi
+    if [ -f "$1/xlesssitio" ]; then
+        cp -a "$1/xlesssitio" "$XLESS_SITIO"
+        if [ -e "$1/xlessactivo" ]; then ln -sf "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO";
+        else rm -f "$XLESS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/meektlssitio" ]; then
+        cp -a "$1/meektlssitio" "$MEEKTLS_SITIO"
+        if [ -e "$1/meektlsactivo" ]; then ln -sf "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO";
+        else rm -f "$MEEKTLS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/xh2sitio" ]; then
+        cp -a "$1/xh2sitio" "$XH2_SITIO"
+        if [ -e "$1/xh2activo" ]; then ln -sf "$XH2_SITIO" "$XH2_ACTIVO_SITIO";
+        else rm -f "$XH2_ACTIVO_SITIO"; fi
+    else
+        rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/wssitio" ]; then
+        cp -a "$1/wssitio" "$WS_SITIO"
+        if [ -e "$1/wsactivo" ]; then ln -sf "$WS_SITIO" "$WS_ACTIVO_SITIO";
+        else rm -f "$WS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/v2sitio" ]; then
+        cp -a "$1/v2sitio" "$NGINX_SITIO"
+        if [ -e "$1/v2activo" ]; then ln -sf "$NGINX_SITIO" "$NGINX_ACTIVO";
+        else rm -f "$NGINX_ACTIVO"; fi
+    else
+        rm -f "$NGINX_SITIO" "$NGINX_ACTIVO"
+    fi
+    if [ -f "$1/stream" ]; then cp -a "$1/stream" "$SSL_STREAM"; else rm -f "$SSL_STREAM"; fi
+    if [ -f "$1/xlessservice" ]; then
+        cp -a "$1/xlessservice" /etc/systemd/system/vpnpack-xless.service
+    else
+        rm -f /etc/systemd/system/vpnpack-xless.service
+    fi
+}
+
+# Revierte archivos y servicios. Usa XLESS_ESTABA / XLESS_NGINX_ESTABA.
+xless_revertir() { # directorio_respaldo
+    xless_respaldo_restaurar "$1"
+    systemctl daemon-reload 2>/dev/null
+    if [ "${XLESS_ESTABA:-0}" = "1" ]; then
+        systemctl restart vpnpack-xless 2>/dev/null
+    else
+        systemctl stop vpnpack-xless 2>/dev/null
+    fi
+    if [ "${XLESS_NGINX_ESTABA:-0}" = "1" ]; then
+        nginx -t >/dev/null 2>&1 && { systemctl reload nginx 2>/dev/null \
+            || systemctl restart nginx 2>/dev/null; }
+    else
+        systemctl stop nginx 2>/dev/null
+    fi
+}
+
+xless_instalar() {
+    local ruta0 interno0 activo0 propio0 tls0 ruta interno propio tls respaldo
+    local ocupantes defecto vp vd vt ws_interno meek_interno xh2_interno pv pm
+    read -r ruta0 interno0 activo0 propio0 tls0 <<EOF
+$(xless_conf)
+EOF
+    echo -e "${B}XLESS${N} (tipo VLESS propio, usuarios UUID con vencimiento)"
+    echo "Websocket tras Nginx por ruta propia (el servidor escucha"
+    echo "solo en 127.0.0.1) y, si quieres, TLS directo en su puerto"
+    echo "con SNI libre. Con V2Ray+TLS entra por su sitio; con"
+    echo "MEEKTLS/XH2 por su sitio TLS propio; si no, sitio TLS"
+    echo "propio con certificado autofirmado y server_name _."
+    echo
+    read -rp "Ruta propia [$ruta0]: " ruta
+    ruta="${ruta:-$ruta0}"
+    case "$ruta" in /*) ;; *) ruta="/$ruta" ;; esac
+    if ! echo "$ruta" | grep -qE '^/[A-Za-z0-9._~/-]+$' \
+       || [ "$ruta" = "/" ] || [ "$ruta" = "/vless" ] \
+       || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(ws_ruta)" ] \
+       || [ "$ruta" = "$(meektls_ruta)" ] \
+       || [ "$ruta" = "$(xh2_ruta)" ]; then
+        echo -e "${R}Ruta invalida o reservada.${N}"; pausa; return
+    fi
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+    else
+        vp=""; vd="-"; vt=0
+    fi
+    # Puerto TLS directo (0 = apagado), validado contra el resto.
+    while true; do
+        read -rp "Puerto TLS directo, 0 = apagado [$tls0]: " tls
+        tls="${tls:-$tls0}"
+        case "$tls" in ''|*[!0-9]*)
+            echo -e "${R}Puerto invalido.${N}"; continue ;;
+        esac
+        if [ "$tls" -gt 65535 ] || [ "$tls" = "22" ]; then
+            echo -e "${R}Ese puerto no sirve.${N}"; continue
+        fi
+        if [ "$tls" -gt 0 ] && ssl_activo \
+           && [ "$tls" = "$(ssl_puerto_publico)" ]; then
+            echo -e "${A}El puerto $tls lo usa SSH por SSL; elige otro.${N}"
+            tls0="$tls"; continue
+        fi
+        if [ "$tls" -gt 0 ] && ws_necesita_sitio_propio \
+           && [ "$tls" = "$(ws_puerto_propio)" ]; then
+            echo -e "${A}El puerto $tls lo usa WebSocket en claro; elige otro.${N}"
+            tls0="$tls"; continue
+        fi
+        if [ "$tls" -gt 0 ] && [ -e "$NGINX_ACTIVO" ] && [ "$tls" = "$vp" ]; then
+            echo -e "${A}El puerto $tls lo usa V2Ray/Nginx; elige otro.${N}"
+            tls0="$tls"; continue
+        fi
+        if [ "$tls" -gt 0 ] && meektls_necesita_sitio_propio \
+           && [ "$tls" = "$(meektls_puerto_propio)" ]; then
+            echo -e "${A}El puerto $tls lo usa el sitio TLS de MEEKTLS; elige otro.${N}"
+            tls0="$tls"; continue
+        fi
+        if [ "$tls" -gt 0 ] && xh2_necesita_sitio_propio \
+           && [ "$tls" = "$(xh2_puerto_propio)" ]; then
+            echo -e "${A}El puerto $tls lo usa el sitio TLS de XH2; elige otro.${N}"
+            tls0="$tls"; continue
+        fi
+        if [ "$tls" = "$CHECKUSER_PUERTO" ] && checkuser_activo; then
+            echo -e "${A}El puerto $tls lo usa CheckUser; elige otro.${N}"
+            tls0="$tls"; continue
+        fi
+        ocupantes=""
+        [ "$tls" -gt 0 ] && ocupantes=$(puerto_ocupantes "$tls")
+        if [ -n "$ocupantes" ] \
+           && echo "$ocupantes" | grep -qvE 'xless'; then
+            echo -e "${A}El puerto $tls lo usa otro servicio; elige otro.${N}"
+            tls0="$tls"; continue
+        fi
+        break
+    done
+    # Puerto del sitio TLS propio, solo si hace falta sitio.
+    propio="$propio0"
+    if [ "$vt" = "1" ]; then
+        propio=0
+        echo "Con V2Ray+TLS la ruta va en el sitio del dominio (:$vp)."
+    elif meektls_activo; then
+        propio=0
+        echo "Con MEEKTLS la ruta va en su sitio TLS propio"
+        echo "(:$(meektls_puerto_publico), mismo 443 si lo tiene)."
+    elif xh2_activo; then
+        propio=0
+        echo "Con XH2 la ruta va en su sitio TLS propio"
+        echo "(:$(xh2_puerto_publico), mismo 443 si lo tiene)."
+    else
+        defecto=$(xless_puerto_propio)
+        while true; do
+            propio=$(preguntar_puerto "$defecto")
+            case "$propio" in ''|*[!0-9]*)
+                echo -e "${R}Puerto invalido.${N}"; continue ;;
+            esac
+            if [ "$propio" -lt 1 ] || [ "$propio" -gt 65535 ] \
+               || [ "$propio" = "22" ] || [ "$propio" = "$tls" ]; then
+                echo -e "${R}Ese puerto no sirve.${N}"; continue
+            fi
+            if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
+                echo -e "${A}El puerto $propio lo usa SSH por SSL; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            if ws_necesita_sitio_propio \
+               && [ "$propio" = "$(ws_puerto_propio)" ]; then
+                echo -e "${A}El puerto $propio lo usa WebSocket en claro; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            if [ -e "$NGINX_ACTIVO" ] && [ "$propio" = "$vp" ]; then
+                echo -e "${A}El puerto $propio lo usa V2Ray en claro; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            if [ "$propio" = "$CHECKUSER_PUERTO" ] && checkuser_activo; then
+                echo -e "${A}El puerto $propio lo usa CheckUser; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            ocupantes=$(puerto_ocupantes "$propio")
+            if [ -n "$ocupantes" ] \
+               && echo "$ocupantes" | grep -qv nginx; then
+                echo -e "${A}El puerto $propio lo usa otro servicio; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            break
+        done
+    fi
+
+    instalar_paquetes nginx openssl
+    if ! nginx_instalado; then
+        echo -e "${R}No se pudo instalar Nginx.${N}"; pausa; return
+    fi
+    if [ ! -x "$BASE/xless" ]; then
+        echo -e "${R}Falta $BASE/xless (binario Go); actualiza el script.${N}"
+        pausa; return
+    fi
+
+    # Puerto interno libre (o el guardado si lo tiene el propio
+    # servidor); sin pisar los internos de WebSocket, MEEKTLS,
+    # XH2 ni los de Xray.
+    ws_interno=$(ws_conf | cut -d' ' -f2)
+    meek_interno=$(meektls_conf | cut -d' ' -f2)
+    xh2_interno=$(xh2_conf | cut -d' ' -f2)
+    read -r pv pm <<EOF
+$(xray_puertos)
+EOF
+    interno="$interno0"
+    ocupantes=$(puerto_ocupantes "$interno")
+    if [ "$interno" = "$ws_interno" ] || [ "$interno" = "$meek_interno" ] \
+       || [ "$interno" = "$xh2_interno" ] \
+       || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ] \
+       || { [ -n "$ocupantes" ] \
+            && echo "$ocupantes" | grep -qvE 'xless'; }; then
+        interno=10006
+        while [ -n "$(puerto_ocupantes "$interno")" ] \
+              || [ "$interno" = "$ws_interno" ] \
+              || [ "$interno" = "$meek_interno" ] \
+              || [ "$interno" = "$xh2_interno" ] \
+              || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ]; do
+            interno=$((interno + 1))
+        done
+    fi
+
+    mkdir -p "$CONF"
+    touch "$XLESS_DB"; chmod 600 "$XLESS_DB"
+    if ! xless_cert_asegurar; then
+        echo -e "${R}No se pudo crear el certificado autofirmado.${N}"
+        pausa; return
+    fi
+
+    respaldo=$(mktemp -d)
+    xless_respaldo_guardar "$respaldo"
+    XLESS_ESTABA=0; XLESS_NGINX_ESTABA=0
+    systemctl is-active --quiet vpnpack-xless 2>/dev/null && XLESS_ESTABA=1
+    systemctl is-active --quiet nginx 2>/dev/null && XLESS_NGINX_ESTABA=1
+
+    echo "$ruta $interno 1 $propio $tls" > "$XLESS_CONF"
+    cp "$BASE/xless" /usr/local/bin/vpnpack-xless
+    chmod +x /usr/local/bin/vpnpack-xless
+    cat > /etc/systemd/system/vpnpack-xless.service <<EOF
+[Unit]
+Description=XLESS (websocket tras Nginx y TLS directo)
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/vpnpack-xless --listen-ws 127.0.0.1:$interno --ruta $ruta --listen-tls $tls --db $XLESS_DB --allow-private 0 --max-global 512 --max-ip 64
+Restart=always
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    if ! xless_nginx_aplicar; then
+        echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+        xless_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    systemctl daemon-reload
+    systemctl enable vpnpack-xless >/dev/null 2>&1
+    systemctl restart vpnpack-xless
+    sleep 1
+    if ! systemctl is-active --quiet vpnpack-xless \
+       || [ -z "$(puerto_ocupantes "$interno")" ] \
+       || { [ "$tls" -gt 0 ] && [ -z "$(puerto_ocupantes "$tls")" ]; }; then
+        echo -e "${R}El servidor XLESS no arranco; revirtiendo.${N}"
+        xless_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+    systemctl enable nginx >/dev/null 2>&1
+    if [ "$XLESS_NGINX_ESTABA" = "1" ]; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx
+    else
+        systemctl start nginx
+    fi
+    if ! systemctl is-active --quiet nginx; then
+        echo -e "${R}Nginx no arranco; revirtiendo.${N}"
+        xless_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    # Firewall: solo el puerto TLS directo si esta activo (el
+    # 443 de Nginx ya lo abren los demas protocolos).
+    if [ "$tls" -gt 0 ]; then
+        abrir_puerto "$tls/tcp"
+        echo "Abre tambien el puerto $tls/tcp en el firewall de tu"
+        echo "proveedor (AWS, etc.) si lo tiene cerrado."
+    fi
+    rm -rf "$respaldo"
+    echo -e "${V}Listo: Nginx -> ruta $ruta -> XLESS 127.0.0.1:$interno${N}"
+    xless_explicar_entrada
+    pausa
+}
+
+xless_desactivar() {
+    local ruta interno activo propio tls respaldo
+    read -r ruta interno activo propio tls <<EOF
+$(xless_conf)
+EOF
+    if [ "$activo" != "1" ] \
+       && ! systemctl is-active --quiet vpnpack-xless 2>/dev/null; then
+        echo -e "${A}XLESS ya esta desactivado.${N}"; pausa; return
+    fi
+    respaldo=$(mktemp -d)
+    xless_respaldo_guardar "$respaldo"
+    XLESS_ESTABA=0; XLESS_NGINX_ESTABA=0
+    systemctl is-active --quiet vpnpack-xless 2>/dev/null && XLESS_ESTABA=1
+    systemctl is-active --quiet nginx 2>/dev/null && XLESS_NGINX_ESTABA=1
+
+    echo "$ruta $interno 0 $propio $tls" > "$XLESS_CONF"
+    if nginx_instalado && ! xless_nginx_aplicar; then
+        echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+        xless_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+    systemctl disable --now vpnpack-xless 2>/dev/null
+    if [ "$XLESS_NGINX_ESTABA" = "1" ]; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx
+    fi
+    rm -rf "$respaldo"
+    echo -e "${A}XLESS desactivado (ruta, usuarios y config guardados).${N}"
+    pausa
+}
+
+proto_xless() {
+    local op
+    while true; do
+        encabezado
+        printf " ${V}XLESS${N}  ${G}ruta %s · interno 127.0.0.1:%s · TLS directo %s${N}\n" \
+            "$(xless_ruta)" "$(xless_conf | cut -d' ' -f2)" \
+            "$(xless_puerto_tls)"
+        if xless_activo; then
+            xless_explicar_entrada
+        else
+            echo "Tipo VLESS propio (usuarios UUID con vencimiento, TCP y"
+            echo "UDP): websocket tras Nginx por ruta propia y TLS directo"
+            echo "opcional con SNI libre. Usa Instalar/activar."
+        fi
+        echo
+        opciones 1 "Crear usuario"        2 "Borrar usuario"
+        opciones 3 "Listar usuarios"      4 "Renovar/extender dias"
+        opciones 5 "Ver enlace"           6 "Eliminar vencidos"
+        opciones 7 "Instalar/activar"     8 "Desactivar"
+        opciones 9 "Ruta/puerto TLS"      0 "Volver"
+        echo
+        read -rp "► Elige una opción: " op
+        case "$op" in
+            1) xless_crear;;        2) xless_borrar;;
+            3) xless_listar;;       4) xless_renovar;;
+            5) xless_ver_enlace;;   6) xless_limpiar_vencidos;;
+            7|9) xless_instalar;;
+            8) xless_desactivar;;
+            0) return;;
         esac
     done
 }
@@ -3628,6 +4541,7 @@ $ssl
 $(ws_location)
 $(meektls_location)
 $(xh2_location)
+$(xless_location)
     location / {
         return 404;
     }
@@ -4092,14 +5006,14 @@ menu_protocolos() {
         encabezado; estado
         echo " 1) OpenSSH        2) SSL+Nginx     3) WebSocket"
         echo " 4) V2Ray/Xray     5) MEEKTLS       6) XH2"
-        echo " 7) $TCP_NOMBRE           8) $UDP_NOMBRE           9) $DNS_NOMBRE"
-        echo " 10) SlowDNS       0) Volver"
+        echo " 7) XLESS          8) $TCP_NOMBRE           9) $UDP_NOMBRE"
+        echo " 10) $DNS_NOMBRE           11) SlowDNS      0) Volver"
         read -rp "Opcion: " op
         case "$op" in
             1) proto_openssh;; 2) proto_stunnel;; 3) proto_ws;;
             4) proto_xray;; 5) proto_meektls;; 6) proto_xh2;;
-            7) proto_tcp;; 8) proto_udp;; 9) proto_dns;;
-            10) proto_slowdns;;
+            7) proto_xless;; 8) proto_tcp;; 9) proto_udp;;
+            10) proto_dns;; 11) proto_slowdns;;
             0) return;;
         esac
     done
@@ -4444,6 +5358,7 @@ herramienta_actualizar() {
        && curl -fsSL "$REPO_URL/vpnpack/wsproxy" -o /tmp/wsproxy.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/meek" -o /tmp/meek.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/h2" -o /tmp/h2.nuevo \
+       && curl -fsSL "$REPO_URL/vpnpack/xless" -o /tmp/xless.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/tcp" -o /tmp/tcp.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/udp" -o /tmp/udp.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/dns" -o /tmp/dns.nuevo \
@@ -4453,6 +5368,7 @@ herramienta_actualizar() {
         install -m 755 /tmp/wsproxy.nuevo "$BASE/wsproxy"
         install -m 755 /tmp/meek.nuevo "$BASE/meek"
         install -m 755 /tmp/h2.nuevo "$BASE/h2"
+        install -m 755 /tmp/xless.nuevo "$BASE/xless"
         install -m 755 /tmp/tcp.nuevo "$BASE/tcp"
         install -m 755 /tmp/udp.nuevo "$BASE/udp"
         install -m 755 /tmp/dns.nuevo "$BASE/dns"
@@ -4471,6 +5387,11 @@ herramienta_actualizar() {
             install -m 755 /tmp/h2.nuevo /usr/local/bin/vpnpack-h2
             systemctl is-active --quiet vpnpack-h2 2>/dev/null \
                 && systemctl restart vpnpack-h2
+        fi
+        if [ -e /usr/local/bin/vpnpack-xless ]; then
+            install -m 755 /tmp/xless.nuevo /usr/local/bin/vpnpack-xless
+            systemctl is-active --quiet vpnpack-xless 2>/dev/null \
+                && systemctl restart vpnpack-xless
         fi
         if [ -e /usr/local/bin/vpnpack-tcp ]; then
             install -m 755 /tmp/tcp.nuevo /usr/local/bin/vpnpack-tcp
@@ -4502,10 +5423,10 @@ herramienta_actualizar() {
 herramienta_desinstalar() {
     local r; read -rp "Quitar $MARCA? No borra protocolos ni usuarios. (s/n): " r
     [ "$r" = "s" ] || return
-    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-h2 vpnpack-tcp vpnpack-udp vpnpack-dns vpnpack-checkuser 2>/dev/null
-    rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO" "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-h2 vpnpack-xless vpnpack-tcp vpnpack-udp vpnpack-dns vpnpack-checkuser 2>/dev/null
+    rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO" "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" "$XH2_SITIO" "$XH2_ACTIVO_SITIO" "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
     nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
-    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-h2 /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns /usr/local/bin/vpnpack-checkuser
+    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-h2 /usr/local/bin/vpnpack-xless /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns /usr/local/bin/vpnpack-checkuser
     rm -f /etc/systemd/system/vpnpack-*.service /etc/systemd/system/vpnpack-*.timer
     systemctl daemon-reload
     echo -e "${V}Panel desinstalado. Datos en $CONF y $BASE quedan como respaldo.${N}"
@@ -4563,16 +5484,17 @@ menu_principal() {
     opciones 8  "OpenSSH"               9  "SSL/TLS+Nginx"
     opciones 10 "WebSocket"             11 "V2Ray/Xray"
     opciones 12 "MEEKTLS"               13 "XH2"
-    opciones 14 "$TCP_NOMBRE"                15 "$UDP_NOMBRE"
-    opciones 16 "$DNS_NOMBRE"                17 "SlowDNS"
+    opciones 14 "XLESS"                 15 "$TCP_NOMBRE"
+    opciones 16 "$UDP_NOMBRE"                17 "$DNS_NOMBRE"
+    opciones 18 "SlowDNS"
 
     seccion "HERRAMIENTAS"
-    opciones 18 "Puertos / firewall"    19 "Prueba de velocidad"
-    opciones 20 "Fail2ban"              21 "Bot de Telegram"
-    opciones 22 "Banner SSH"            23 "CheckUser"
+    opciones 19 "Puertos / firewall"    20 "Prueba de velocidad"
+    opciones 21 "Fail2ban"              22 "Bot de Telegram"
+    opciones 23 "Banner SSH"            24 "CheckUser"
 
     seccion "SISTEMA"
-    opciones 24 "Actualizar script"     25 "Desinstalar panel"
+    opciones 25 "Actualizar script"     26 "Desinstalar panel"
     opciones 0  "Salir"
     echo
 }
@@ -4588,12 +5510,13 @@ while true; do
         8) proto_openssh;;        9) proto_stunnel;;
         10) proto_ws;;            11) proto_xray;;
         12) proto_meektls;;       13) proto_xh2;;
-        14) proto_tcp;;           15) proto_udp;;
-        16) proto_dns;;           17) proto_slowdns;;
-        18) herramienta_puertos;; 19) herramienta_speed;;
-        20) herramienta_fail2ban;; 21) herramienta_bot;;
-        22) herramienta_banner;; 23) herramienta_checkuser;;
-        24) herramienta_actualizar;; 25) herramienta_desinstalar;;
+        14) proto_xless;;         15) proto_tcp;;
+        16) proto_udp;;           17) proto_dns;;
+        18) proto_slowdns;;
+        19) herramienta_puertos;; 20) herramienta_speed;;
+        21) herramienta_fail2ban;; 22) herramienta_bot;;
+        23) herramienta_banner;; 24) herramienta_checkuser;;
+        25) herramienta_actualizar;; 26) herramienta_desinstalar;;
         0) exit 0;;
     esac
 done
