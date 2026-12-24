@@ -34,14 +34,18 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
 
 - `install` — instalador.
 - `vpnpack/vpnpack` — menu principal.
-- `vpnpack/wsproxy.py` — proxy del protocolo WebSocket (solo 127.0.0.1,
+- `vpnpack/wsproxy` — binario Go estatico del protocolo WebSocket
+  (fuente `vpnpack/wsproxy.go`, solo stdlib; escucha solo 127.0.0.1,
   token en `/etc/vpnpack/ws.token`, limites por IP y global).
+  En la app sera un modo WebSocket con campos
+  servidor/puerto/ruta/token/SNI/Host, sin payload editable:
+  el cliente manda el handshake el solo.
 - `vpnpack/limitar.sh` — limitador de conexiones/vencimientos.
 - Datos en el VPS: `/etc/vpnpack/` (usuarios.db, certificados, clientes).
 
 ## Notas
 
-- Todo con `apt-get`, systemd y python3; nada de python2.
+- Todo con `apt-get` y systemd; el WebSocket es binario Go, sin Python.
 - Idempotente: reinstalar un protocolo no rompe lo demas; la config
 - **No probado todavia en un VPS real**: solo sintaxis revisada.
   Antes de usarlo en produccion, probarlo en una maquina de prueba

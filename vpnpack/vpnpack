@@ -853,8 +853,8 @@ ws_token_asegurar() {
         if command -v openssl >/dev/null 2>&1; then
             openssl rand -hex 24 > "$WS_TOKEN"
         else
-            python3 -c 'import secrets; print(secrets.token_hex(24))' \
-                > "$WS_TOKEN"
+            head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$WS_TOKEN"
+            echo >> "$WS_TOKEN"
         fi
     fi
     chmod 600 "$WS_TOKEN"
@@ -1026,12 +1026,12 @@ EOF
         done
     fi
 
-    instalar_paquetes python3 nginx openssl
-    if ! nginx_instalado || ! command -v python3 >/dev/null 2>&1; then
-        echo -e "${R}No se pudo instalar Nginx o python3.${N}"; pausa; return
+    instalar_paquetes nginx openssl
+    if ! nginx_instalado; then
+        echo -e "${R}No se pudo instalar Nginx.${N}"; pausa; return
     fi
-    if [ ! -f "$BASE/wsproxy.py" ]; then
-        echo -e "${R}Falta $BASE/wsproxy.py; actualiza el script.${N}"
+    if [ ! -x "$BASE/wsproxy" ]; then
+        echo -e "${R}Falta $BASE/wsproxy (binario Go); actualiza el script.${N}"
         pausa; return
     fi
 
@@ -1039,7 +1039,7 @@ EOF
     interno="$interno0"
     ocupantes=$(puerto_ocupantes "$interno")
     if [ -n "$ocupantes" ] \
-       && echo "$ocupantes" | grep -qvE 'wsproxy|python'; then
+       && echo "$ocupantes" | grep -qvE 'wsproxy'; then
         interno=10003
         while [ -n "$(puerto_ocupantes "$interno")" ]; do
             interno=$((interno + 1))
@@ -1056,14 +1056,14 @@ EOF
     systemctl is-active --quiet nginx 2>/dev/null && WS_NGINX_ESTABA=1
 
     echo "$ruta $interno 1 $propio" > "$WS_CONF"
-    cp "$BASE/wsproxy.py" /usr/local/bin/vpnpack-wsproxy
+    cp "$BASE/wsproxy" /usr/local/bin/vpnpack-wsproxy
     chmod +x /usr/local/bin/vpnpack-wsproxy
     cat > /etc/systemd/system/vpnpack-ws.service <<EOF
 [Unit]
 Description=WebSocket SSH detras de Nginx
 After=network.target
 [Service]
-ExecStart=/usr/bin/python3 /usr/local/bin/vpnpack-wsproxy --port $interno --route $ruta --token-file $WS_TOKEN --dest-port 22 --max-global 64 --max-ip 8 --pad 1
+ExecStart=/usr/local/bin/vpnpack-wsproxy --port $interno --route $ruta --token-file $WS_TOKEN --dest-port 22 --max-global 64 --max-ip 8 --pad 1
 Restart=always
 NoNewPrivileges=true
 PrivateTmp=true
@@ -1141,8 +1141,8 @@ ws_rotar_token() {
     if command -v openssl >/dev/null 2>&1; then
         openssl rand -hex 24 > "$WS_TOKEN"
     else
-        python3 -c 'import secrets; print(secrets.token_hex(24))' \
-            > "$WS_TOKEN"
+        head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$WS_TOKEN"
+        echo >> "$WS_TOKEN"
     fi
     chmod 600 "$WS_TOKEN"
     # El proxy lee el token en cada handshake; reiniciar es solo
@@ -1918,10 +1918,10 @@ herramienta_banner() {
 herramienta_actualizar() {
     echo "Descargando actualizacion desde $REPO_URL"
     if curl -fsSL "$REPO_URL/vpnpack/vpnpack" -o /tmp/vpnpack.nuevo \
-       && curl -fsSL "$REPO_URL/vpnpack/wsproxy.py" -o /tmp/wsproxy.nuevo; then
+       && curl -fsSL "$REPO_URL/vpnpack/wsproxy" -o /tmp/wsproxy.nuevo; then
         install -m 755 /tmp/vpnpack.nuevo "/usr/local/bin/$COMANDO"
         mkdir -p "$BASE"
-        install -m 755 /tmp/wsproxy.nuevo "$BASE/wsproxy.py"
+        install -m 755 /tmp/wsproxy.nuevo "$BASE/wsproxy"
         if [ -e /usr/local/bin/vpnpack-wsproxy ]; then
             install -m 755 /tmp/wsproxy.nuevo /usr/local/bin/vpnpack-wsproxy
             systemctl is-active --quiet vpnpack-ws 2>/dev/null \
