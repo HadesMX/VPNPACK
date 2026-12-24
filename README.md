@@ -40,9 +40,13 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   Nginx), XUDP (UDP directo propio, sin SNI/Host/payload, solo contrasena,
   directo en el puerto UDP 443 sin Nginx, parece QUIC), XDNS (tunel
   propio en consultas DNS TXT, UDP 53, exige dominio con registro NS
-  hacia el VPS; sin dominio no se instala) y SlowDNS (pendiente de
+  hacia el VPS; sin dominio no se instala), SlowDNS (pendiente de
   dominio con registro NS; comparte el puerto 53 con XDNS, no pueden
-  estar activos a la vez).
+  estar activos a la vez) y Frente 443 (frente unico TLS en el 443
+  con SNI libre: SSH directo a su destino, rutas HTTP/1.1 a los
+  backends internos y HTTP/2 crudo al Nginx interno
+  127.0.0.1:10443, sin ssl_preread ni sitios propios en otro
+  puerto; ver abajo).
 - **Herramientas**: puertos/firewall, prueba de velocidad, fail2ban,
   bot de Telegram, banner SSH, CheckUser (vigencia de usuarios para
   la app, ver abajo), Panel web (administrar el VPS desde el
@@ -252,6 +256,44 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
 - `vpnpack/webpanel` — binario Go estatico del Panel web
   (fuente `vpnpack/webpanel.go`, solo stdlib; ver la seccion
   Panel web abajo).
+- `vpnpack/frente` — binario Go estatico del Frente 443
+  (fuente `vpnpack/frente.go`, solo stdlib). Escucha en el
+  puerto **443**, termina TLS con **SNI libre** (certificado
+  Let's Encrypt del dominio de V2Ray si hay, si no autofirmado
+  en `/etc/vpnpack/frente.pem`) y deriva por ruta: SSH directo
+  a su destino (stunnel ya no hace falta para esa entrada,
+  aunque puede quedar en su puerto interno), las rutas
+  HTTP/1.1 (WebSocket, MEEKTLS, XLESS, WireGuard WS,
+  /vless y /vmess) a sus backends internos y el HTTP/2 crudo
+  al Nginx interno `127.0.0.1:10443`, donde vive la location
+  grpc de XH2 y el resto de rutas para h2. Lee dinamicamente
+  los `.nginx`/`.puertos` de `/etc/vpnpack`, asi que instalar
+  o desactivar los demas protocolos con el frente activo no
+  exige reiniciarlo. Con el frente
+  activo el 443 es solo suyo: el stream `ssl_preread` de
+  SSL+Nginx queda como comentario, el sitio TLS de V2Ray
+  escucha solo en `127.0.0.1:10443`, los sitios propios
+  (WebSocket en claro y TLS de MEEKTLS/XH2/XLESS/WireGuard WS)
+  se retiran y, si no hay sitio TLS de V2Ray, el panel crea el
+  sitio interno del frente (`default_server` en
+  `127.0.0.1:10443`, ssl http2, certificado del frente) para
+  que el backend h2 exista siempre. Desaparece la salvedad
+  del `ssl_preread`: ya no hay un SNI que se vaya a SSH, el
+  SNI y el Host de la app son libres en todos los protocolos
+  y el puerto publico de todos es el 443. En el panel:
+  Protocolos → Frente 443 → instalar/activar, desactivar,
+  desinstalar y ver datos (servicio systemd `vpnpack-frente`,
+  config `/etc/vpnpack/frente.conf` con `443 1|0`, idempotente
+  con reversion si `nginx -t` o el arranque del frente
+  fallan; tambien desde el panel web). Ver datos muestra el
+  pin SHA-256 del certificado (subcomando `pin` del binario):
+  con certificado autofirmado la app debe aceptar ese pin, y
+  con Let's Encrypt y SNI del dominio valida como cualquier
+  HTTPS. Al desactivar o desinstalar se restaura el
+  comportamiento anterior (ssl_preread, sitios propios y
+  sitio de V2Ray en su puerto publico, segun lo que este
+  activo); desinstalar borra el certificado autofirmado, asi
+  que al reinstalar cambia el pin.
 - `vpnpack/limitar.sh` — limitador de conexiones/vencimientos.
 - Datos en el VPS: `/etc/vpnpack/` (usuarios.db, certificados, clientes).
 
@@ -261,7 +303,7 @@ Administrar el VPS desde el navegador, sin entrar por SSH para
 cada cosa: ver el estado y los protocolos, e instalar,
 desactivar o rotar el token de los protocolos que ya maneja el
 menu (SSL/TLS, WebSocket, MEEKTLS, XH2, XLESS, WireGuard WS,
-XTCP, XUDP, XDNS, V2Ray/Xray y CheckUser).
+XTCP, XUDP, XDNS, V2Ray/Xray, CheckUser y Frente 443).
 
 Se activa desde la terminal, en **Herramientas → Panel web →
 Instalar/activar** (tambien opcion 26 del menu principal). Ahi

@@ -96,6 +96,18 @@ CHECKUSER_PUERTO=8443
 WEB_CONF="$CONF/webpanel.conf"
 WEB_ADMIN="$CONF/webpanel.admin"
 WEB_PUERTO_DEFECTO=8444
+# Frente unico TLS 443: binario Go propio que termina TLS en
+# el 443 con SNI libre y deriva por ruta: SSH directo a su
+# destino, rutas HTTP/1.1 a los backends internos y HTTP/2
+# crudo al Nginx interno 127.0.0.1:10443 (h2-backend). Lee
+# dinamicamente los .nginx/.puertos de $CONF. Registro:
+# $FRENTE_CONF -> "443 activo" (443 fijo); certificado
+# Let's Encrypt del dominio de V2Ray o autofirmado $FRENTE_PEM.
+FRENTE_CONF="$CONF/frente.conf"
+FRENTE_PEM="$CONF/frente.pem"
+FRENTE_SITIO="/etc/nginx/sites-available/vpnpack-frente"
+FRENTE_ACTIVO_SITIO="/etc/nginx/sites-enabled/vpnpack-frente"
+FRENTE_PUERTO=443
 REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"  
 VERSION="1.0"
 
@@ -264,8 +276,10 @@ celda_v2ray() {
             puerto=80
         fi ;;
     esac
+    frente_activo && puerto=$FRENTE_PUERTO
     if systemctl is-active --quiet xray 2>/dev/null \
-       && systemctl is-active --quiet nginx 2>/dev/null; then
+       && { systemctl is-active --quiet nginx 2>/dev/null \
+            || frente_entrada_ok; }; then
         estado="ON"; color="$V"; texto_puerto=":$puerto"
     fi
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "V2Ray+Nginx" "$texto_puerto"
@@ -279,7 +293,15 @@ celda_ssl() {
         read -r puerto _ _ _ < "$SSL_CONF" 2>/dev/null
     fi
     case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
-    if systemctl is-active --quiet stunnel4 2>/dev/null \
+    if frente_activo; then
+        # El frente releva SSH directo a su destino en el 443;
+        # stunnel ya no hace falta para esta entrada.
+        puerto=$FRENTE_PUERTO
+        if ssl_activo \
+           && systemctl is-active --quiet vpnpack-frente 2>/dev/null; then
+            estado="ON"; color="$V"; texto_puerto=":$puerto"
+        fi
+    elif systemctl is-active --quiet stunnel4 2>/dev/null \
        && systemctl is-active --quiet nginx 2>/dev/null; then
         estado="ON"; color="$V"; texto_puerto=":$puerto"
     fi
@@ -293,7 +315,7 @@ celda_ws() {
     puerto=$(ws_puerto_publico 2>/dev/null)
     case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
     if systemctl is-active --quiet vpnpack-ws 2>/dev/null \
-       && systemctl is-active --quiet nginx 2>/dev/null; then
+       && frente_entrada_ok; then
         estado="ON"; color="$V"; texto_puerto=":$puerto"
     fi
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "WebSocket" "$texto_puerto"
@@ -306,7 +328,7 @@ celda_meektls() {
     puerto=$(meektls_puerto_publico 2>/dev/null)
     case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
     if systemctl is-active --quiet vpnpack-meektls 2>/dev/null \
-       && systemctl is-active --quiet nginx 2>/dev/null; then
+       && frente_entrada_ok; then
         estado="ON"; color="$V"; texto_puerto=":$puerto"
     fi
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "MEEKTLS" "$texto_puerto"
@@ -319,7 +341,8 @@ celda_xh2() {
     puerto=$(xh2_puerto_publico 2>/dev/null)
     case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
     if systemctl is-active --quiet vpnpack-h2 2>/dev/null \
-       && systemctl is-active --quiet nginx 2>/dev/null; then
+       && systemctl is-active --quiet nginx 2>/dev/null \
+       && frente_ok_si_activo; then
         estado="ON"; color="$V"; texto_puerto=":$puerto"
     fi
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "XH2" "$texto_puerto"
@@ -333,7 +356,7 @@ celda_xless() {
     puerto=$(xless_puerto_publico 2>/dev/null)
     case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
     if systemctl is-active --quiet vpnpack-xless 2>/dev/null \
-       && systemctl is-active --quiet nginx 2>/dev/null; then
+       && frente_entrada_ok; then
         estado="ON"; color="$V"; texto_puerto=":$puerto"
     fi
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "XLESS" "$texto_puerto"
@@ -346,7 +369,7 @@ celda_wgws() {
     puerto=$(wgws_puerto_publico 2>/dev/null)
     case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
     if systemctl is-active --quiet vpnpack-wgws 2>/dev/null \
-       && systemctl is-active --quiet nginx 2>/dev/null; then
+       && frente_entrada_ok; then
         estado="ON"; color="$V"; texto_puerto=":$puerto"
     fi
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "WireGuard WS" "$texto_puerto"
@@ -385,6 +408,15 @@ celda_dns() {
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "$DNS_NOMBRE" "$texto_puerto"
 }
 
+# Frente unico TLS 443: ON si su servicio escucha en el 443.
+celda_frente() {
+    local estado="OFF" color="$R" texto_puerto="—"
+    if systemctl is-active --quiet vpnpack-frente 2>/dev/null; then
+        estado="ON"; color="$V"; texto_puerto=":$FRENTE_PUERTO"
+    fi
+    printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "Frente 443" "$texto_puerto"
+}
+
 estado() {
     printf " ${V}ESTADO AHORA${N}\n"
     celda_servicio "OpenSSH" "ssh" "sshd" "22"
@@ -401,7 +433,8 @@ estado() {
     celda_servicio "SlowDNS" "" "dnstt" "53"; echo
     celda_servicio "Fail2ban" "fail2ban" "fail2ban" ""
     celda_servicio "CheckUser" "vpnpack-checkuser" "checkuser" "8443"; echo
-    celda_servicio "Panel web" "vpnpack-web" "vpnpack-web" "$(web_puerto)"; echo
+    celda_servicio "Panel web" "vpnpack-web" "vpnpack-web" "$(web_puerto)"
+    celda_frente; echo
 }
 
 barra() { # porcentaje -> barra de 20 bloques █░
@@ -624,6 +657,59 @@ proto_openssh() {
     pausa
 }
 
+# ---------------- Frente unico TLS 443 ----------------
+# Con el frente activo el 443 es solo suyo: el stream
+# ssl_preread desaparece (comentario), el sitio TLS de V2Ray
+# escucha solo en 127.0.0.1:10443 y los sitios propios
+# (WebSocket en claro y TLS de MEEKTLS/XH2/XLESS/WireGuard WS)
+# se retiran; las rutas entran por el frente (HTTP/1.1 directo
+# al backend, HTTP/2 crudo al Nginx interno 10443, que siempre
+# existe con las locations, incluida la grpc de XH2). Sin
+# frente, todo vuelve a como estaba (ver frente_desactivar).
+frente_conf() { # imprime "puerto activo" (puerto fijo 443)
+    local puerto="" activo=""
+    if [ -f "$FRENTE_CONF" ]; then
+        read -r puerto activo < "$FRENTE_CONF" 2>/dev/null
+    fi
+    case "$puerto" in ''|*[!0-9]*) puerto=$FRENTE_PUERTO ;; esac
+    case "$activo" in 1) ;; *) activo=0 ;; esac
+    echo "$puerto $activo"
+}
+
+frente_activo() {
+    local puerto activo
+    read -r puerto activo <<EOF
+$(frente_conf)
+EOF
+    [ "$activo" = "1" ]
+}
+
+frente_puerto_publico() { echo "$FRENTE_PUERTO"; }
+
+# Entrada publica de las rutas HTTP/1.1: con frente es el
+# propio frente; sin frente, Nginx como siempre.
+frente_entrada_ok() {
+    if frente_activo; then
+        systemctl is-active --quiet vpnpack-frente 2>/dev/null
+    else
+        systemctl is-active --quiet nginx 2>/dev/null
+    fi
+}
+
+# Para lo que ademas necesita el Nginx interno (XH2): si el
+# frente esta activo en config, su servicio debe estar arriba.
+frente_ok_si_activo() {
+    ! frente_activo \
+        || systemctl is-active --quiet vpnpack-frente 2>/dev/null
+}
+
+frente_explicar_entrada() { # ruta
+    echo "Entrada: Frente :$FRENTE_PUERTO con TLS, ruta $1."
+    echo "SNI y Host libres: pon el que quieras; el frente termina"
+    echo "TLS y deriva por ruta (HTTP/1.1 al backend interno y"
+    echo "HTTP/2 al Nginx interno 127.0.0.1:$V2RAY_HTTPS_INTERNO)."
+}
+
 # ---------------- SSL/TLS SSH detras de Nginx ----------------
 # Compatible con X CLOUD modo SSH-TLS: la app manda TLS con SNI
 # LIBRE (el que escriba el usuario). Nginx stream con ssl_preread
@@ -655,6 +741,13 @@ EOF
 
 ssl_puerto_publico() {
     local puerto interno destino activo
+    # Con el frente activo, SSH entra por el 443 del frente
+    # (relevo directo al destino), sea cual sea el puerto
+    # guardado para el stream.
+    if frente_activo; then
+        echo "$FRENTE_PUERTO"
+        return
+    fi
     read -r puerto interno destino activo <<EOF
 $(ssl_conf)
 EOF
@@ -677,6 +770,14 @@ puerto_ocupantes_udp() {
 # con TLS esta activo en el mismo puerto publico.
 ssl_stream_escribir() {
     local puerto interno destino activo vp vd vt mapa="" carga=""
+    if frente_activo; then
+        # El 443 es del frente: sin ssl_preread ni stream. Se
+        # deja un comentario para que el include siga valido.
+        mkdir -p /etc/nginx
+        printf '# %s - Frente 443 activo: sin ssl_preread (el 443 lo escucha el frente)\n' \
+            "$MARCA" > "$SSL_STREAM"
+        return 0
+    fi
     read -r puerto interno destino activo <<EOF
 $(ssl_conf)
 EOF
@@ -841,6 +942,10 @@ EOF
            || [ "$p" = "$V2RAY_HTTPS_INTERNO" ]; then
             echo -e "${R}Ese puerto no sirve.${N}"; continue
         fi
+        # Con el frente activo no hay stream que escuche en
+        # este puerto: queda guardado para cuando el frente se
+        # desactive y SSH entra ya por el 443 del frente.
+        frente_activo && break
         # V2Ray sin TLS en ese puerto: el stream romperia su HTTP.
         if [ -f "$NGINXV" ] && [ -e "$NGINX_ACTIVO" ]; then
             read -r vp vd vt < "$NGINXV" 2>/dev/null
@@ -943,20 +1048,37 @@ EOF
     else
         systemctl start nginx
     fi
-    if ! esperar_servicio nginx "tcp:$p"; then
+    if frente_activo; then
+        if ! esperar_servicio nginx "tcp:$V2RAY_HTTPS_INTERNO"; then
+            echo -e "${R}Nginx no quedo en el interno $V2RAY_HTTPS_INTERNO; revirtiendo.${N}"
+            ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+        fi
+    elif ! esperar_servicio nginx "tcp:$p"; then
         echo -e "${R}Nginx no quedo escuchando en $p; revirtiendo.${N}"
         ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
 
-    abrir_puerto "$p/tcp"
+    if frente_activo; then
+        abrir_puerto "$FRENTE_PUERTO/tcp"
+    else
+        abrir_puerto "$p/tcp"
+    fi
     rm -rf "$respaldo"
-    echo -e "${V}Listo: Nginx :$p (ssl_preread) -> stunnel 127.0.0.1:$interno -> SSH 127.0.0.1:$destino${N}"
-    echo "En X CLOUD (SSH-TLS): servidor $(ip_publica), puerto $p,"
-    echo "SNI libre: pon el que quieras, no pide dominio."
-    if [ -f "$NGINXV" ] && [ -e "$NGINX_ACTIVO" ]; then
-        read -r vp vd vt < "$NGINXV" 2>/dev/null
-        if [ "$vt" = "1" ] && [ "$vp" = "$p" ]; then
-            echo -e "${A}Ojo: el SNI $vd va a V2Ray; usa cualquier otro para SSH.${N}"
+    if frente_activo; then
+        echo -e "${V}Listo: Frente :$FRENTE_PUERTO -> SSH 127.0.0.1:$destino (relevo directo)${N}"
+        echo "En X CLOUD (SSH-TLS): servidor $(ip_publica), puerto $FRENTE_PUERTO,"
+        echo "SNI libre: pon el que quieras, no pide dominio."
+        echo "stunnel queda en 127.0.0.1:$interno, pero el frente ya"
+        echo "no lo necesita para esta entrada."
+    else
+        echo -e "${V}Listo: Nginx :$p (ssl_preread) -> stunnel 127.0.0.1:$interno -> SSH 127.0.0.1:$destino${N}"
+        echo "En X CLOUD (SSH-TLS): servidor $(ip_publica), puerto $p,"
+        echo "SNI libre: pon el que quieras, no pide dominio."
+        if [ -f "$NGINXV" ] && [ -e "$NGINX_ACTIVO" ]; then
+            read -r vp vd vt < "$NGINXV" 2>/dev/null
+            if [ "$vt" = "1" ] && [ "$vp" = "$p" ]; then
+                echo -e "${A}Ojo: el SNI $vd va a V2Ray; usa cualquier otro para SSH.${N}"
+            fi
         fi
     fi
     pausa
@@ -999,6 +1121,10 @@ EOF
     fi
     rm -rf "$respaldo"
     echo -e "${A}SSL/TLS desactivado (certificado y config guardados).${N}"
+    if frente_activo; then
+        echo "Con SSL desactivado, el frente deja de relevar SSH;"
+        echo "las demas rutas del 443 siguen igual."
+    fi
     pausa
 }
 
@@ -1086,6 +1212,9 @@ EOF
 ws_necesita_sitio_propio() {
     local vp vd vt propio
     ws_activo || return 1
+    # Con el frente activo la ruta entra por su 443: el sitio
+    # propio en claro se retira y no reclama ningun puerto.
+    frente_activo && return 1
     propio=$(ws_puerto_propio)
     if [ -e "$NGINX_ACTIVO" ]; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
@@ -1109,6 +1238,10 @@ ws_necesita_sitio_propio() {
 # Puerto publico principal por donde entra la ruta (para estado).
 ws_puerto_publico() {
     local vp vd vt
+    if frente_activo; then
+        echo "$FRENTE_PUERTO"
+        return
+    fi
     if ws_necesita_sitio_propio; then
         ws_puerto_propio
         return
@@ -1207,6 +1340,11 @@ ws_token_asegurar() {
 ws_explicar_entrada() {
     local vp vd vt ruta
     ruta=$(ws_ruta)
+    if frente_activo; then
+        frente_explicar_entrada "$ruta"
+        echo "El payload va dentro de TLS; el Host del payload es libre."
+        return
+    fi
     if [ -e "$NGINX_ACTIVO" ]; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
         if [ "$vt" = "1" ] && [ "$vd" != "-" ]; then
@@ -1371,7 +1509,12 @@ EOF
     else
         vp=""; vd="-"; vt=0
     fi
-    if [ "$vt" = "1" ]; then
+    if frente_activo; then
+        # propio queda guardado para cuando el frente se
+        # desactive; ahora la ruta entra por su 443.
+        echo "Con el Frente 443 activo la ruta va por el frente;"
+        echo "no hace falta sitio propio en claro."
+    elif [ "$vt" = "1" ]; then
         propio=0
         echo "Con V2Ray+TLS la ruta va en el sitio del dominio (:$vp)."
     elif ssl_activo && [ "$(ssl_puerto_publico)" = "443" ] \
@@ -1702,6 +1845,10 @@ EOF
 meektls_necesita_sitio_propio() {
     local vp vd vt
     meektls_activo || return 1
+    # Con el frente activo la ruta entra por su 443 (HTTP/1.1
+    # directo al backend y HTTP/2 por el Nginx interno): el
+    # sitio TLS propio se retira.
+    frente_activo && return 1
     if [ -e "$NGINX_ACTIVO" ]; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
         [ "$vt" = "1" ] && return 1
@@ -1712,6 +1859,10 @@ meektls_necesita_sitio_propio() {
 # Puerto publico principal por donde entra la ruta (para estado).
 meektls_puerto_publico() {
     local vp vd vt
+    if frente_activo; then
+        echo "$FRENTE_PUERTO"
+        return
+    fi
     if meektls_necesita_sitio_propio; then
         meektls_puerto_propio
         return
@@ -1838,6 +1989,10 @@ meektls_token_asegurar() {
 meektls_explicar_entrada() {
     local vp vd vt ruta
     ruta=$(meektls_ruta)
+    if frente_activo; then
+        frente_explicar_entrada "$ruta"
+        return
+    fi
     if [ -e "$NGINX_ACTIVO" ]; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
         if [ "$vt" = "1" ] && [ "$vd" != "-" ]; then
@@ -2000,7 +2155,10 @@ EOF
     else
         vp=""; vd="-"; vt=0
     fi
-    if [ "$vt" = "1" ]; then
+    if frente_activo; then
+        echo "Con el Frente 443 activo la ruta va por el frente;"
+        echo "no hace falta sitio TLS propio."
+    elif [ "$vt" = "1" ]; then
         propio=0
         echo "Con V2Ray+TLS la ruta va en el sitio del dominio (:$vp)."
     else
@@ -2339,6 +2497,9 @@ EOF
 xh2_necesita_sitio_propio() {
     local vp vd vt
     xh2_activo || return 1
+    # Con el frente activo, el HTTP/2 crudo va al Nginx
+    # interno 10443 (location grpc ahi): sin sitio TLS propio.
+    frente_activo && return 1
     if [ -e "$NGINX_ACTIVO" ]; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
         [ "$vt" = "1" ] && return 1
@@ -2350,6 +2511,10 @@ xh2_necesita_sitio_propio() {
 # Puerto publico principal por donde entra la ruta (para estado).
 xh2_puerto_publico() {
     local vp vd vt
+    if frente_activo; then
+        echo "$FRENTE_PUERTO"
+        return
+    fi
     if xh2_necesita_sitio_propio; then
         xh2_puerto_propio
         return
@@ -2467,7 +2632,18 @@ EOF
 # nginx -t al final, ya con los archivos ordenados. No recarga
 # Nginx.
 sitios_tls_propios_escribir() {
-    if meektls_necesita_sitio_propio; then
+    if frente_activo; then
+        # Los sitios TLS propios se retiran (no reclaman el 443
+        # ni ningun puerto) y queda el Nginx interno 10443:
+        # el sitio TLS de V2Ray si existe, o el sitio interno
+        # del frente con las locations (ver
+        # frente_sitio_interno_escribir).
+        rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" \
+              "$XH2_SITIO" "$XH2_ACTIVO_SITIO" \
+              "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO" \
+              "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
+        frente_sitio_interno_escribir || return 1
+    elif meektls_necesita_sitio_propio; then
         rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO" \
               "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO" \
               "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
@@ -2493,6 +2669,8 @@ sitios_tls_propios_escribir() {
               "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO" \
               "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
     fi
+    # Sin frente, su sitio interno no debe quedar escuchando.
+    frente_activo || rm -f "$FRENTE_SITIO" "$FRENTE_ACTIVO_SITIO"
     command -v nginx >/dev/null 2>&1 || return 0
     nginx_validar
 }
@@ -2533,6 +2711,10 @@ xh2_token_asegurar() {
 xh2_explicar_entrada() {
     local vp vd vt ruta
     ruta=$(xh2_ruta)
+    if frente_activo; then
+        frente_explicar_entrada "$ruta"
+        return
+    fi
     if [ -e "$NGINX_ACTIVO" ]; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
         if [ "$vt" = "1" ] && [ "$vd" != "-" ]; then
@@ -2716,7 +2898,10 @@ EOF
     else
         vp=""; vd="-"; vt=0
     fi
-    if [ "$vt" = "1" ]; then
+    if frente_activo; then
+        echo "Con el Frente 443 activo la ruta va por el frente"
+        echo "(HTTP/2 al Nginx interno); sin sitio TLS propio."
+    elif [ "$vt" = "1" ]; then
         propio=0
         echo "Con V2Ray+TLS la ruta va en el sitio del dominio (:$vp)."
     elif meektls_activo; then
@@ -3050,6 +3235,7 @@ EOF
 xless_necesita_sitio_propio() {
     local vp vd vt
     xless_activo || return 1
+    frente_activo && return 1
     if [ -e "$NGINX_ACTIVO" ]; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
         [ "$vt" = "1" ] && return 1
@@ -3063,6 +3249,10 @@ xless_necesita_sitio_propio() {
 # (para estado y enlace).
 xless_puerto_publico() {
     local vp vd vt
+    if frente_activo; then
+        echo "$FRENTE_PUERTO"
+        return
+    fi
     if [ -e "$NGINX_ACTIVO" ]; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
         if [ "$vt" = "1" ]; then
@@ -3177,6 +3367,16 @@ xless_explicar_entrada() {
     local vp vd vt ruta tls
     ruta=$(xless_ruta)
     tls=$(xless_puerto_tls)
+    if frente_activo; then
+        frente_explicar_entrada "$ruta"
+        if [ "$tls" -gt 0 ]; then
+            echo "Ademas, TLS directo en el puerto $tls (sin Nginx, SNI libre,"
+            echo "certificado autofirmado): en la app, tipo tls y ese puerto."
+        else
+            echo "TLS directo apagado (solo websocket por el frente)."
+        fi
+        return
+    fi
     if [ -e "$NGINX_ACTIVO" ]; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
         if [ "$vt" = "1" ] && [ "$vd" != "-" ]; then
@@ -3490,6 +3690,11 @@ EOF
         if [ "$tls" -gt 65535 ] || [ "$tls" = "22" ]; then
             echo -e "${R}Ese puerto no sirve.${N}"; continue
         fi
+        if [ "$tls" -gt 0 ] && frente_activo \
+           && [ "$tls" = "$FRENTE_PUERTO" ]; then
+            echo -e "${A}El puerto $tls lo usa el Frente 443; elige otro.${N}"
+            tls0="$tls"; conflicto_puerto || return; continue
+        fi
         if [ "$tls" -gt 0 ] && ssl_activo \
            && [ "$tls" = "$(ssl_puerto_publico)" ]; then
             echo -e "${A}El puerto $tls lo usa SSH por SSL; elige otro.${N}"
@@ -3529,7 +3734,10 @@ EOF
     done
     # Puerto del sitio TLS propio, solo si hace falta sitio.
     propio="$propio0"
-    if [ "$vt" = "1" ]; then
+    if frente_activo; then
+        echo "Con el Frente 443 activo la ruta websocket va por"
+        echo "el frente; no hace falta sitio TLS propio."
+    elif [ "$vt" = "1" ]; then
         propio=0
         echo "Con V2Ray+TLS la ruta va en el sitio del dominio (:$vp)."
     elif meektls_activo; then
@@ -3860,6 +4068,7 @@ EOF
 wgws_necesita_sitio_propio() {
     local vp vd vt
     wgws_activo || return 1
+    frente_activo && return 1
     if [ -e "$NGINX_ACTIVO" ]; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
         [ "$vt" = "1" ] && return 1
@@ -3874,6 +4083,10 @@ wgws_necesita_sitio_propio() {
 # (para estado y config de la app).
 wgws_puerto_publico() {
     local vp vd vt
+    if frente_activo; then
+        echo "$FRENTE_PUERTO"
+        return
+    fi
     if [ -e "$NGINX_ACTIVO" ]; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
         if [ "$vt" = "1" ]; then
@@ -4107,6 +4320,12 @@ wgws_quitar_vencidos_interfaz() {
 wgws_explicar_entrada() {
     local vp vd vt ruta
     ruta=$(wgws_ruta)
+    if frente_activo; then
+        frente_explicar_entrada "$ruta"
+        echo "WireGuard escucha solo en local (UDP $(wgws_puerto_wg), sin"
+        echo "abrir al publico): el puente le pasa los paquetes."
+        return
+    fi
     if [ -e "$NGINX_ACTIVO" ]; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
         if [ "$vt" = "1" ] && [ "$vd" != "-" ]; then
@@ -4536,7 +4755,10 @@ EOF
     done
     # Puerto del sitio TLS propio, solo si hace falta sitio.
     propio="$propio0"
-    if [ "$vt" = "1" ]; then
+    if frente_activo; then
+        echo "Con el Frente 443 activo la ruta websocket va por"
+        echo "el frente; no hace falta sitio TLS propio."
+    elif [ "$vt" = "1" ]; then
         propio=0
         echo "Con V2Ray+TLS la ruta va en el sitio del dominio (:$vp)."
     elif meektls_activo; then
@@ -5941,6 +6163,11 @@ nginx_instalado() { command -v nginx >/dev/null 2>&1; }
 # 0 si el puerto TCP esta libre o lo escucha el propio Nginx.
 puerto_libre_o_nginx() {
     local ocupantes
+    # Con el frente activo, el 443 publico es suyo y Nginx
+    # queda interno: elegir 443 no es un conflicto.
+    if frente_activo && [ "$1" = "$FRENTE_PUERTO" ]; then
+        return 0
+    fi
     ocupantes=$(ss -tlnp 2>/dev/null | awk -v p=":$1" '$4 ~ p"$" {print}')
     [ -z "$ocupantes" ] && return 0
     echo "$ocupantes" | grep -qv nginx && return 1
@@ -5986,7 +6213,11 @@ $(xray_puertos)
 EOF
     if [ "$dominio" = "-" ]; then server_name="_"; else server_name="$dominio"; fi
     escucha="$puerto"
-    if [ "$tls" = "1" ] && ssl_activo \
+    if [ "$tls" = "1" ] && frente_activo; then
+        # El 443 es del frente: el sitio TLS solo escucha en el
+        # interno, adonde el frente manda el HTTP/2 crudo.
+        escucha="127.0.0.1:$V2RAY_HTTPS_INTERNO"
+    elif [ "$tls" = "1" ] && ssl_activo \
        && [ "$(ssl_puerto_publico)" = "$puerto" ]; then
         # Comparte el puerto con SSL: Nginx stream (ssl_preread)
         # manda el SNI de este dominio aqui adentro.
@@ -5997,6 +6228,13 @@ EOF
     ssl_certificate /etc/letsencrypt/live/$dominio/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/$dominio/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;"
+    elif frente_activo \
+         && { [ "$puerto" = "$FRENTE_PUERTO" ] \
+              || [ "$puerto" = "$V2RAY_HTTPS_INTERNO" ]; }; then
+        # Sin TLS no puede reclamar el 443 del frente ni el
+        # interno 10443: el sitio en claro queda solo en
+        # loopback (las rutas publicas entran por el frente).
+        ssl="    listen 127.0.0.1:10080;"
     else
         ssl="    listen $puerto;"
     fi
@@ -6131,7 +6369,7 @@ EOF
 
 v2ray_enlace() { # nombre credencial protocolo
     local nombre="$1" uuid="$2" proto="$3"
-    local puerto dominio tls direccion host sni="" alpn="" seguridad json
+    local puerto dominio tls direccion host sni="" alpn="" seguridad json pin=""
     read -r puerto dominio tls <<EOF
 $(nginx_v2ray_conf)
 EOF
@@ -6167,7 +6405,15 @@ EOF
         echo "${enlace}#$MARCA-$nombre"
         return 0
     fi
-    if [ "$tls" = "1" ] && [ "$dominio" != "-" ]; then
+    if frente_activo; then
+        # Por el frente entra con TLS en el 443 y SNI libre,
+        # haya o no dominio/TLS en el sitio de Nginx.
+        puerto=$FRENTE_PUERTO
+        seguridad="tls"; alpn="http/1.1"
+        [ "$dominio" != "-" ] && sni="$dominio"
+        # SNI libre en la app: el pin autentica el certificado.
+        pin=$(frente_pin 2>/dev/null) || pin=""
+    elif [ "$tls" = "1" ] && [ "$dominio" != "-" ]; then
         seguridad="tls"; sni="$dominio"; alpn="http/1.1"
     else
         seguridad="none"
@@ -6175,10 +6421,11 @@ EOF
     if [ "$proto" = "vmess" ]; then
         local tls_json=""
         [ "$seguridad" = "tls" ] && tls_json="tls"
-        json="{\"v\":\"2\",\"ps\":\"$MARCA-$nombre\",\"add\":\"$direccion\",\"port\":\"$puerto\",\"id\":\"$uuid\",\"aid\":\"0\",\"scy\":\"auto\",\"net\":\"ws\",\"type\":\"none\",\"host\":\"$host\",\"path\":\"/vmess\",\"tls\":\"$tls_json\",\"sni\":\"$sni\",\"alpn\":\"$alpn\"}"
+        json="{\"v\":\"2\",\"ps\":\"$MARCA-$nombre\",\"add\":\"$direccion\",\"port\":\"$puerto\",\"id\":\"$uuid\",\"aid\":\"0\",\"scy\":\"auto\",\"net\":\"ws\",\"type\":\"none\",\"host\":\"$host\",\"path\":\"/vmess\",\"tls\":\"$tls_json\",\"sni\":\"$sni\",\"alpn\":\"$alpn\",\"pcs\":\"$pin\"}"
         echo "vmess://$(printf '%s' "$json" | base64 -w0)"
     elif [ "$seguridad" = "tls" ]; then
-        echo "vless://$uuid@$direccion:$puerto?encryption=none&security=tls&type=ws&host=$host&path=%2Fvless&sni=$sni&alpn=http%2F1.1#$MARCA-$nombre"
+        local pcs_q=""; [ -n "$pin" ] && pcs_q="&pcs=$pin"
+        echo "vless://$uuid@$direccion:$puerto?encryption=none&security=tls&type=ws&host=$host&path=%2Fvless&sni=$sni&alpn=http%2F1.1$pcs_q#$MARCA-$nombre"
     else
         echo "vless://$uuid@$direccion:$puerto?encryption=none&security=none&type=ws&host=$host&path=%2Fvless#$MARCA-$nombre"
     fi
@@ -6410,11 +6657,18 @@ EOF
     fi
 
     # Sin TLS no puede compartir puerto con SSL (stream ssl_preread
-    # espera un ClientHello TLS, no HTTP plano).
-    while [ "$tls" = "0" ] && ssl_activo \
-          && [ "$puerto" = "$(ssl_puerto_publico)" ]; do
-        echo -e "${A}El puerto $puerto lo usa SSL/TLS; V2Ray sin TLS necesita otro.${N}"
+    # espera un ClientHello TLS, no HTTP plano) ni con el frente
+    # (su 443 ya termina TLS; en claro necesita otro puerto).
+    while [ "$tls" = "0" ] \
+          && { { ssl_activo && [ "$puerto" = "$(ssl_puerto_publico)" ]; } \
+               || { frente_activo && [ "$puerto" = "$FRENTE_PUERTO" ]; }; }; do
+        if frente_activo && [ "$puerto" = "$FRENTE_PUERTO" ]; then
+            echo -e "${A}El puerto $puerto lo usa el Frente 443; V2Ray sin TLS necesita otro.${N}"
+        else
+            echo -e "${A}El puerto $puerto lo usa SSL/TLS; V2Ray sin TLS necesita otro.${N}"
+        fi
         puerto=$(v2ray_elegir_puerto 80 "$pv" "$pm")
+        [ -n "$puerto" ] || { pausa; return; }
     done
 
     # Respaldos para revertir si la validacion falla.
@@ -6489,7 +6743,12 @@ EOF
         pausa; return
     fi
 
-    abrir_puerto "$puerto/tcp"
+    if frente_activo; then
+        abrir_puerto "$FRENTE_PUERTO/tcp"
+        [ "$tls" = "0" ] && abrir_puerto "$puerto/tcp"
+    else
+        abrir_puerto "$puerto/tcp"
+    fi
     if hysteria_activo; then abrir_puerto "$(hysteria_puerto)/udp"; fi
     systemctl daemon-reload
     systemctl enable --now xray; systemctl restart xray
@@ -6498,7 +6757,13 @@ EOF
     if ! systemctl reload nginx; then
         systemctl restart nginx
     fi
-    esperar_servicio nginx "tcp:$puerto" || echo -e "${A}Ojo: Nginx no quedo escuchando en $puerto; revisa: systemctl status nginx${N}"
+    if frente_activo; then
+        esperar_servicio nginx "tcp:$V2RAY_HTTPS_INTERNO" || echo -e "${A}Ojo: Nginx no quedo en el interno $V2RAY_HTTPS_INTERNO; revisa: systemctl status nginx${N}"
+        # El frente relee la config y el certificado en cada
+        # conexion: no hay que reiniciarlo por este cambio.
+    else
+        esperar_servicio nginx "tcp:$puerto" || echo -e "${A}Ojo: Nginx no quedo escuchando en $puerto; revisa: systemctl status nginx${N}"
+    fi
     # Primera instalacion sin usuarios: uno VLESS para no dejarlo vacio.
     if [ ! -s "$DBV" ]; then
         local uuid vence
@@ -6509,7 +6774,13 @@ EOF
         echo -e "${V}Usuario VLESS principal creado (vence $vence):${N}"
         v2ray_enlace "principal" "$uuid" "vless"
     fi
-    if [ "$tls" = "1" ]; then
+    if frente_activo; then
+        echo -e "${V}Listo: Frente :$FRENTE_PUERTO con TLS (SNI libre) -> Xray interno.${N}"
+        echo "Enlaces type=ws, security=tls, puerto $FRENTE_PUERTO,"
+        echo "path /vless y /vmess; Nginx queda interno"
+        echo "(127.0.0.1:$V2RAY_HTTPS_INTERNO para el HTTP/2)."
+        [ "$tls" = "0" ] && echo "El sitio en claro sigue en :$puerto."
+    elif [ "$tls" = "1" ]; then
         echo -e "${V}Listo: Nginx :$puerto con TLS ($dominio) -> Xray interno.${N}"
         echo "Enlaces type=ws, security=tls, path /vless y /vmess."
         if ssl_activo && [ "$(ssl_puerto_publico)" = "$puerto" ]; then
@@ -6793,6 +7064,488 @@ proto_slowdns() {
 }
 
 
+# ---------------- Frente 443 (instalar/desactivar) ----------------
+# El binario (vpnpack/frente.go) escucha en el 443, termina
+# TLS con SNI libre (certificado Let's Encrypt del dominio de
+# V2Ray o autofirmado $FRENTE_PEM) y deriva: SSH directo a su
+# destino, rutas HTTP/1.1 a los backends internos y HTTP/2
+# crudo al Nginx interno 127.0.0.1:10443. Lee dinamicamente
+# los .nginx/.puertos de $CONF, asi instalar/desactivar los
+# demas protocolos con el frente activo no exige reiniciarlo
+# (salvo cambio de dominio/certificado de V2Ray).
+frente_bin() {
+    if [ -x /usr/local/bin/vpnpack-frente ]; then
+        echo /usr/local/bin/vpnpack-frente
+    elif [ -x "$BASE/frente" ]; then
+        echo "$BASE/frente"
+    fi
+}
+
+# Pin SHA-256 del certificado que usa el frente (subcomando
+# pin del binario). Vacio si no hay binario o no responde.
+frente_pin() {
+    local bin salida=""
+    bin=$(frente_bin)
+    [ -n "$bin" ] || return 1
+    salida=$(timeout 5 "$bin" pin --conf "$CONF" 2>/dev/null) || salida=""
+    [ -n "$salida" ] \
+        || salida=$(timeout 5 "$bin" pin 2>/dev/null) || salida=""
+    [ -n "$salida" ] || return 1
+    printf '%s\n' "$salida" | head -n 1
+}
+
+# Dominio de V2Ray con TLS y certificado Let's Encrypt
+# presente, o vacio. Es el mismo criterio del binario para
+# usar ese certificado en vez del autofirmado (y el del sitio
+# interno, para que el pin coincida en HTTP/1.1 y HTTP/2).
+frente_dominio_le() {
+    local vp vd vt
+    [ -f "$NGINXV" ] || return 0
+    read -r vp vd vt < "$NGINXV" 2>/dev/null
+    if [ "$vt" = "1" ] && [ -n "$vd" ] && [ "$vd" != "-" ] \
+       && [ -f "/etc/letsencrypt/live/$vd/fullchain.pem" ] \
+       && [ -f "/etc/letsencrypt/live/$vd/privkey.pem" ]; then
+        echo "$vd"
+    fi
+}
+
+# Asegura el certificado autofirmado si no hay Let's Encrypt:
+# primero se le pide al propio binario (pin lo genera en su
+# formato) y si no aparece, se crea con openssl como el resto
+# de .pem del panel (certificado y clave en un archivo, 600).
+frente_cert_asegurar() {
+    local bin
+    mkdir -p "$CONF"
+    [ -n "$(frente_dominio_le)" ] && return 0
+    if [ ! -f "$FRENTE_PEM" ]; then
+        bin=$(frente_bin)
+        [ -n "$bin" ] \
+            && timeout 5 "$bin" pin --conf "$CONF" >/dev/null 2>&1
+    fi
+    if [ ! -f "$FRENTE_PEM" ]; then
+        command -v openssl >/dev/null 2>&1 || return 1
+        openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+            -keyout "$FRENTE_PEM" -out "$FRENTE_PEM" \
+            -subj "/CN=$MARCA" 2>/dev/null || return 1
+    fi
+    chmod 600 "$FRENTE_PEM"
+}
+
+# 0 si el sitio TLS de V2Ray esta activo: ese sitio, movido al
+# interno 10443, ya es el Nginx interno del frente.
+frente_v2ray_tls_activo() {
+    local vp vd vt
+    [ -e "$NGINX_ACTIVO" ] && [ -f "$NGINXV" ] || return 1
+    read -r vp vd vt < "$NGINXV" 2>/dev/null
+    [ "$vt" = "1" ] && [ -n "$vd" ] && [ "$vd" != "-" ]
+}
+
+# Locations /vless y /vmess para el sitio interno cuando
+# V2Ray va sin TLS (su sitio en claro no recibe el HTTP/2).
+frente_v2ray_locations() {
+    local pv pm
+    [ -e "$NGINX_ACTIVO" ] || return 0
+    read -r pv pm <<EOF
+$(xray_puertos)
+EOF
+    cat <<EOF
+    location /vless {
+        proxy_pass http://127.0.0.1:$pv;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    location /vmess {
+        proxy_pass http://127.0.0.1:$pm;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+EOF
+}
+
+# Sitio Nginx interno del frente: solo hace falta sin sitio
+# TLS de V2Ray. Escucha solo en 127.0.0.1:10443, ssl http2 y
+# default_server, con el certificado del frente (Let's
+# Encrypt del dominio si hay, si no el autofirmado) y las
+# locations existentes, incluida la grpc de XH2: es el
+# backend h2 del frente y debe existir siempre que este
+# activo. No valida (lo hace sitios_tls_propios_escribir).
+frente_sitio_interno_escribir() {
+    local dominio cert clave
+    if ! frente_activo || frente_v2ray_tls_activo; then
+        rm -f "$FRENTE_SITIO" "$FRENTE_ACTIVO_SITIO"
+        return 0
+    fi
+    frente_cert_asegurar || return 1
+    dominio=$(frente_dominio_le)
+    if [ -n "$dominio" ]; then
+        cert="/etc/letsencrypt/live/$dominio/fullchain.pem"
+        clave="/etc/letsencrypt/live/$dominio/privkey.pem"
+    else
+        cert="$FRENTE_PEM"
+        clave="$FRENTE_PEM"
+    fi
+    mkdir -p "$(dirname "$FRENTE_SITIO")" "$(dirname "$FRENTE_ACTIVO_SITIO")"
+    cat > "$FRENTE_SITIO.tmp" <<EOF
+# $MARCA - Frente 443: Nginx interno HTTP/2 (solo 127.0.0.1)
+server {
+    listen 127.0.0.1:$V2RAY_HTTPS_INTERNO ssl http2 default_server;
+    server_name _;
+    ssl_certificate $cert;
+    ssl_certificate_key $clave;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+$(frente_v2ray_locations)
+$(ws_location)
+$(meektls_location)
+$(xh2_location)
+$(xless_location)
+$(wgws_location)
+    location / {
+        return 404;
+    }
+}
+EOF
+    mv "$FRENTE_SITIO.tmp" "$FRENTE_SITIO"
+    ln -sf "$FRENTE_SITIO" "$FRENTE_ACTIVO_SITIO"
+}
+
+# Reescribe todo Nginx segun el estado del frente (activo o
+# no): sitio de V2Ray, sitio en claro de WebSocket, sitios TLS
+# propios / interno del frente y stream SSL. Valida con
+# nginx -t. No recarga.
+frente_nginx_aplicar() {
+    local vp vd vt
+    if [ -e "$NGINX_ACTIVO" ] && [ -f "$NGINXV" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        nginx_v2ray_escribir "$vp" "$vd" "$vt" || return 1
+    fi
+    ws_sitio_propio_escribir || return 1
+    sitios_tls_propios_escribir || return 1
+    ssl_stream_escribir
+    nginx_validar
+}
+
+# Respaldo/restauracion de lo que toca el frente.
+frente_respaldo_guardar() { # directorio
+    local dir="$1" par nombre ruta sitio activo
+    mkdir -p "$dir"
+    for par in "nginxconf /etc/nginx/nginx.conf" \
+               "stream $SSL_STREAM" \
+               "frenteconf $FRENTE_CONF" \
+               "frenteservice /etc/systemd/system/vpnpack-frente.service" \
+               "frentebin /usr/local/bin/vpnpack-frente" \
+               "v2sitio $NGINX_SITIO" "wssitio $WS_SITIO" \
+               "meektlssitio $MEEKTLS_SITIO" "xh2sitio $XH2_SITIO" \
+               "xlesssitio $XLESS_SITIO" "wgwssitio $WGWS_SITIO" \
+               "frentesitio $FRENTE_SITIO"; do
+        nombre=${par%% *}; ruta=${par#* }
+        [ -f "$ruta" ] && cp -a "$ruta" "$dir/$nombre"
+    done
+    for par in "v2activo $NGINX_ACTIVO" "wsactivo $WS_ACTIVO_SITIO" \
+               "meektlsactivo $MEEKTLS_ACTIVO_SITIO" \
+               "xh2activo $XH2_ACTIVO_SITIO" \
+               "xlessactivo $XLESS_ACTIVO_SITIO" \
+               "wgwsactivo $WGWS_ACTIVO_SITIO" \
+               "frenteactivo $FRENTE_ACTIVO_SITIO"; do
+        nombre=${par%% *}; ruta=${par#* }
+        [ -e "$ruta" ] && touch "$dir/$nombre"
+    done
+    return 0
+}
+
+frente_respaldo_restaurar() { # directorio
+    local dir="$1" par nombre ruta sitio activo
+    for par in "nginxconf /etc/nginx/nginx.conf" \
+               "stream $SSL_STREAM" \
+               "frenteconf $FRENTE_CONF" \
+               "frenteservice /etc/systemd/system/vpnpack-frente.service" \
+               "frentebin /usr/local/bin/vpnpack-frente" \
+               "v2sitio $NGINX_SITIO" "wssitio $WS_SITIO" \
+               "meektlssitio $MEEKTLS_SITIO" "xh2sitio $XH2_SITIO" \
+               "xlesssitio $XLESS_SITIO" "wgwssitio $WGWS_SITIO" \
+               "frentesitio $FRENTE_SITIO"; do
+        nombre=${par%% *}; ruta=${par#* }
+        if [ -f "$dir/$nombre" ]; then
+            mkdir -p "$(dirname "$ruta")"
+            cp -a "$dir/$nombre" "$ruta"
+        else
+            rm -f "$ruta"
+        fi
+    done
+    for par in "v2activo $NGINX_SITIO $NGINX_ACTIVO" \
+               "wsactivo $WS_SITIO $WS_ACTIVO_SITIO" \
+               "meektlsactivo $MEEKTLS_SITIO $MEEKTLS_ACTIVO_SITIO" \
+               "xh2activo $XH2_SITIO $XH2_ACTIVO_SITIO" \
+               "xlessactivo $XLESS_SITIO $XLESS_ACTIVO_SITIO" \
+               "wgwsactivo $WGWS_SITIO $WGWS_ACTIVO_SITIO" \
+               "frenteactivo $FRENTE_SITIO $FRENTE_ACTIVO_SITIO"; do
+        read -r nombre sitio activo <<< "$par"
+        if [ -e "$dir/$nombre" ]; then
+            mkdir -p "$(dirname "$activo")"
+            ln -sf "$sitio" "$activo"
+        else
+            rm -f "$activo"
+        fi
+    done
+}
+
+# Revierte archivos y servicios a como estaban. Usa
+# FRENTE_ESTABA/FRENTE_HABILITADO y
+# FRENTE_NGINX_ESTABA/FRENTE_NGINX_HABILITADO del llamador.
+# Orden: se para el frente (libera el 443), Nginx vuelve a su
+# config anterior y, si el frente estaba activo, arranca otra
+# vez sobre el Nginx ya restaurado.
+frente_revertir() { # directorio_respaldo
+    frente_respaldo_restaurar "$1"
+    systemctl daemon-reload 2>/dev/null
+    systemctl stop vpnpack-frente 2>/dev/null
+    if [ "${FRENTE_NGINX_ESTABA:-0}" = "1" ]; then
+        nginx_validar && systemctl restart nginx 2>/dev/null
+    else
+        systemctl stop nginx 2>/dev/null
+    fi
+    if [ "${FRENTE_NGINX_HABILITADO:-0}" = "1" ]; then
+        systemctl enable nginx >/dev/null 2>&1
+    else
+        systemctl disable nginx >/dev/null 2>&1
+    fi
+    if [ "${FRENTE_HABILITADO:-0}" = "1" ]; then
+        systemctl enable vpnpack-frente >/dev/null 2>&1
+    else
+        systemctl disable vpnpack-frente >/dev/null 2>&1
+    fi
+    if [ "${FRENTE_ESTABA:-0}" = "1" ]; then
+        systemctl restart vpnpack-frente 2>/dev/null
+        esperar_servicio vpnpack-frente "tcp:$FRENTE_PUERTO" || true
+    fi
+}
+
+frente_estado_guardar() {
+    FRENTE_ESTABA=0; FRENTE_HABILITADO=0
+    FRENTE_NGINX_ESTABA=0; FRENTE_NGINX_HABILITADO=0
+    systemctl is-active --quiet vpnpack-frente 2>/dev/null && FRENTE_ESTABA=1
+    systemctl is-enabled --quiet vpnpack-frente 2>/dev/null && FRENTE_HABILITADO=1
+    systemctl is-active --quiet nginx 2>/dev/null && FRENTE_NGINX_ESTABA=1
+    systemctl is-enabled --quiet nginx 2>/dev/null && FRENTE_NGINX_HABILITADO=1
+    return 0
+}
+
+frente_mostrar_datos() {
+    local pin dominio
+    echo
+    echo -e "${B}Datos del Frente 443:${N}"
+    if frente_activo \
+       && systemctl is-active --quiet vpnpack-frente 2>/dev/null; then
+        echo "Estado: activado"
+    elif frente_activo; then
+        echo "Estado: activado en config, pero el servicio no corre (reinstala)"
+    else
+        echo "Estado: desactivado (usa Instalar/activar)"
+    fi
+    echo "Servidor: $(ip_publica)  Puerto: $FRENTE_PUERTO"
+    dominio=$(frente_dominio_le)
+    if [ -n "$dominio" ]; then
+        echo "Certificado: Let's Encrypt de $dominio"
+    else
+        echo "Certificado: autofirmado ($FRENTE_PEM)"
+    fi
+    pin=$(frente_pin)
+    if [ -n "$pin" ]; then
+        echo "Pin SHA-256: $pin"
+    else
+        echo "Pin SHA-256: (sin binario frente; actualiza el script)"
+    fi
+    echo "SNI libre: en la app pon el SNI que quieras (IP o"
+    echo "dominio, tambien Cloudflare) y el Host que quieras; el"
+    echo "frente termina TLS en el $FRENTE_PUERTO y deriva por ruta:"
+    echo "SSH directo a su destino, las rutas HTTP/1.1 a su"
+    echo "backend interno y el HTTP/2 al Nginx interno"
+    echo "127.0.0.1:$V2RAY_HTTPS_INTERNO. Sin ssl_preread: ya no hay un"
+    echo "SNI que se vaya a SSH ni sitios propios en otro puerto."
+    echo "Con certificado autofirmado, la app debe aceptar el"
+    echo "pin de arriba; con Let's Encrypt y SNI del dominio,"
+    echo "valida como cualquier HTTPS."
+}
+
+frente_instalar() {
+    local respaldo ocupantes
+    echo -e "${B}Frente unico TLS $FRENTE_PUERTO${N} (SNI libre, un solo puerto)"
+    echo "El frente toma el $FRENTE_PUERTO y termina TLS: SSH directo"
+    echo "a su destino, rutas HTTP/1.1 a los backends internos y"
+    echo "HTTP/2 crudo al Nginx interno 127.0.0.1:$V2RAY_HTTPS_INTERNO."
+    echo "El stream ssl_preread y los sitios propios se retiran;"
+    echo "al desactivar el frente, todo vuelve a como estaba."
+    echo
+    if [ ! -x "$BASE/frente" ]; then
+        echo -e "${R}Falta $BASE/frente (binario Go); actualiza el script.${N}"
+        pausa; return 1
+    fi
+    instalar_paquetes nginx openssl
+    if ! nginx_instalado; then
+        echo -e "${R}No se pudo instalar Nginx.${N}"; pausa; return 1
+    fi
+    # El 443 solo puede estar libre, en Nginx (stream/sitio que
+    # se va a retirar) o en el propio frente (reinstalar).
+    ocupantes=$(puerto_ocupantes "$FRENTE_PUERTO")
+    if [ -n "$ocupantes" ] \
+       && echo "$ocupantes" | grep -qvE 'nginx|vpnpack-frente'; then
+        echo -e "${R}El puerto $FRENTE_PUERTO lo usa otro servicio; el frente no se instalo.${N}"
+        echo "Desactivalo o mueve su puerto (p. ej. TLS directo de"
+        echo "XLESS o $TCP_NOMBRE en el $FRENTE_PUERTO) y reintenta."
+        pausa; return 1
+    fi
+    ocupantes=$(puerto_ocupantes "$V2RAY_HTTPS_INTERNO")
+    if [ -n "$ocupantes" ] && echo "$ocupantes" | grep -qv nginx; then
+        echo -e "${R}El puerto interno $V2RAY_HTTPS_INTERNO lo usa otro servicio; el frente no se instalo.${N}"
+        pausa; return 1
+    fi
+
+    respaldo=$(mktemp -d)
+    frente_respaldo_guardar "$respaldo"
+    frente_estado_guardar
+
+    mkdir -p "$CONF" /etc/nginx/sites-available /etc/nginx/sites-enabled
+    echo "$FRENTE_PUERTO 1" > "$FRENTE_CONF"
+    install -m 755 "$BASE/frente" /usr/local/bin/vpnpack-frente
+    cat > /etc/systemd/system/vpnpack-frente.service <<EOF
+[Unit]
+Description=Frente unico TLS $FRENTE_PUERTO (SNI libre)
+After=network.target nginx.service
+[Service]
+ExecStart=/usr/local/bin/vpnpack-frente --port $FRENTE_PUERTO --conf $CONF --h2-backend 127.0.0.1:$V2RAY_HTTPS_INTERNO
+Restart=always
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    if ! frente_cert_asegurar || ! frente_nginx_aplicar; then
+        echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+        frente_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return 1
+    fi
+
+    # Reinicio (no reload) de Nginx: el 443 tiene que quedar
+    # libre del todo antes de que el frente lo escuche, y el
+    # interno 10443 arriba para su backend h2.
+    systemctl daemon-reload
+    systemctl enable nginx vpnpack-frente >/dev/null 2>&1
+    systemctl restart nginx
+    if ! esperar_servicio nginx "tcp:$V2RAY_HTTPS_INTERNO"; then
+        echo -e "${R}Nginx no quedo en el interno $V2RAY_HTTPS_INTERNO; revirtiendo.${N}"
+        frente_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return 1
+    fi
+    systemctl restart vpnpack-frente
+    if ! esperar_servicio vpnpack-frente "tcp:$FRENTE_PUERTO"; then
+        echo -e "${R}El frente no arranco en el $FRENTE_PUERTO; revirtiendo.${N}"
+        frente_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return 1
+    fi
+
+    abrir_puerto "$FRENTE_PUERTO/tcp"
+    rm -rf "$respaldo"
+    echo -e "${V}Listo: Frente :$FRENTE_PUERTO (SNI libre) -> SSH/rutas internas + Nginx 127.0.0.1:$V2RAY_HTTPS_INTERNO${N}"
+    frente_mostrar_datos
+    pausa
+    return 0
+}
+
+frente_desactivar() {
+    local respaldo
+    if ! frente_activo \
+       && ! systemctl is-active --quiet vpnpack-frente 2>/dev/null; then
+        echo -e "${A}El Frente 443 ya esta desactivado.${N}"; pausa; return 0
+    fi
+    if ! nginx_instalado; then
+        instalar_paquetes nginx openssl
+        if ! nginx_instalado; then
+            echo -e "${R}No se pudo instalar Nginx; sin cambios.${N}"
+            pausa; return 1
+        fi
+    fi
+    respaldo=$(mktemp -d)
+    frente_respaldo_guardar "$respaldo"
+    frente_estado_guardar
+
+    echo "$FRENTE_PUERTO 0" > "$FRENTE_CONF"
+    if ! frente_nginx_aplicar; then
+        echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+        frente_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return 1
+    fi
+    # Primero se libera el 443 y despues Nginx reinicia ya con
+    # su config anterior (stream ssl_preread, sitios propios y
+    # sitio de V2Ray en su puerto publico, segun lo activo).
+    systemctl disable --now vpnpack-frente 2>/dev/null
+    if [ "$FRENTE_NGINX_ESTABA" = "1" ] \
+       || systemctl is-active --quiet nginx 2>/dev/null; then
+        systemctl restart nginx
+        if ! esperar_servicio nginx; then
+            echo -e "${R}Nginx no arranco sin el frente; revirtiendo.${N}"
+            frente_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return 1
+        fi
+    fi
+    rm -rf "$respaldo"
+    echo -e "${A}Frente 443 desactivado: Nginx volvio a su config anterior.${N}"
+    echo "El certificado y la config del frente quedan guardados."
+    pausa
+    return 0
+}
+
+frente_desinstalar() {
+    confirmar_desinstalar "Frente 443" \
+        " Se borra su certificado autofirmado: al reinstalar se genera uno nuevo y cambia el pin." || return 1
+    frente_desactivar || return 1
+    desinstalar_servicio vpnpack-frente vpnpack-frente
+    rm -f "$FRENTE_CONF" "$FRENTE_PEM" "$FRENTE_SITIO" "$FRENTE_ACTIVO_SITIO"
+    frente_nginx_aplicar >/dev/null 2>&1
+    desinstalar_nginx_recargar
+    echo -e "${V}Frente 443 desinstalado.${N}"
+    pausa
+    return 0
+}
+
+proto_frente() {
+    local op
+    while true; do
+        encabezado
+        printf " ${V}FRENTE 443${N}  ${G}TLS unico · SNI libre · Nginx interno 127.0.0.1:%s${N}\n" \
+            "$V2RAY_HTTPS_INTERNO"
+        if frente_activo; then
+            echo "Estado: activado en el puerto $FRENTE_PUERTO."
+        else
+            echo "Estado: desactivado."
+        fi
+        echo "Un solo 443 para todo: SSH directo a su destino, rutas"
+        echo "HTTP/1.1 a los backends internos y HTTP/2 crudo al"
+        echo "Nginx interno. SNI y Host libres en la app."
+        echo
+        opciones 1 "Instalar/activar"    2 "Desactivar"
+        opciones 3 "Desinstalar"         4 "Ver datos"
+        opciones 0 "Volver"
+        echo
+        read -rp "► Elige una opción: " op
+        case "$op" in
+            1) frente_instalar ;;
+            2) frente_desactivar ;;
+            3) frente_desinstalar ;;
+            4) frente_mostrar_datos; pausa ;;
+            0) return ;;
+        esac
+    done
+}
+
 menu_protocolos() {
     while true; do
         encabezado; estado
@@ -6800,13 +7553,14 @@ menu_protocolos() {
         echo " 4) V2Ray/Xray     5) MEEKTLS       6) XH2"
         echo " 7) XLESS          8) WireGuard WS  9) $TCP_NOMBRE"
         echo " 10) $UDP_NOMBRE           11) $DNS_NOMBRE           12) SlowDNS"
-        echo " 0) Volver"
+        echo " 13) Frente 443     0) Volver"
         read -rp "Opcion: " op
         case "$op" in
             1) proto_openssh;; 2) proto_stunnel;; 3) proto_ws;;
             4) proto_xray;; 5) proto_meektls;; 6) proto_xh2;;
             7) proto_xless;; 8) proto_wgws;; 9) proto_tcp;;
             10) proto_udp;; 11) proto_dns;; 12) proto_slowdns;;
+            13) proto_frente;;
             0) return;;
         esac
     done
@@ -7247,6 +8001,9 @@ web_pedir_acceso() {
 # con puerto_ocupantes.
 web_puerto_reservado() { # puerto
     local puerto="$1" vp vd vt
+    if frente_activo && [ "$puerto" = "$FRENTE_PUERTO" ]; then
+        echo "el Frente 443"; return
+    fi
     if [ "$puerto" = "$CHECKUSER_PUERTO" ] && checkuser_activo; then
         echo "CheckUser"; return
     fi
@@ -7512,7 +8269,7 @@ herramienta_web() {
 ACT_GO_VERSION="1.24.2"
 ACT_GO_SHA256_AMD64="68097bd680839cbc9d464a0edce4f7c333975e27a90246890e9f1078c7e702ad"
 ACT_GO_SHA256_ARM64="756274ea4b68fa5535eb9fe2559889287d725a8da63c6aae4d5f23778c229f4b"
-ACT_BINARIOS="wsproxy meek h2 xless wgws tcp udp dns checkuser webpanel"
+ACT_BINARIOS="wsproxy meek h2 xless wgws tcp udp dns checkuser webpanel frente"
 
 actualizacion_es_elf() {
     [ -s "$1" ] || return 1
@@ -7644,7 +8401,8 @@ herramienta_actualizar() {
                "udp vpnpack-udp vpnpack-udp" \
                "dns vpnpack-dns vpnpack-dns" \
                "checkuser vpnpack-checkuser vpnpack-checkuser" \
-               "webpanel vpnpack-web vpnpack-web"; do
+               "webpanel vpnpack-web vpnpack-web" \
+               "frente vpnpack-frente vpnpack-frente"; do
         set -- $par; binario="$1"; servicio="$3"
         if [ -e "/usr/local/bin/$2" ]; then
             install -m 755 "$tmp/$binario.nuevo" "/usr/local/bin/$2"
@@ -7660,10 +8418,10 @@ herramienta_actualizar() {
 herramienta_desinstalar() {
     local r; read -rp "Quitar $MARCA? No borra protocolos ni usuarios. (s/n): " r
     [ "$r" = "s" ] || return
-    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-h2 vpnpack-xless vpnpack-wgws vpnpack-tcp vpnpack-udp vpnpack-dns vpnpack-checkuser vpnpack-web 2>/dev/null
-    rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO" "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" "$XH2_SITIO" "$XH2_ACTIVO_SITIO" "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO" "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
+    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-h2 vpnpack-xless vpnpack-wgws vpnpack-tcp vpnpack-udp vpnpack-dns vpnpack-checkuser vpnpack-web vpnpack-frente 2>/dev/null
+    rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO" "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" "$XH2_SITIO" "$XH2_ACTIVO_SITIO" "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO" "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO" "$FRENTE_SITIO" "$FRENTE_ACTIVO_SITIO"
     nginx_validar && systemctl reload nginx 2>/dev/null
-    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-h2 /usr/local/bin/vpnpack-xless /usr/local/bin/vpnpack-wgws /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns /usr/local/bin/vpnpack-checkuser /usr/local/bin/vpnpack-web
+    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-h2 /usr/local/bin/vpnpack-xless /usr/local/bin/vpnpack-wgws /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns /usr/local/bin/vpnpack-checkuser /usr/local/bin/vpnpack-web /usr/local/bin/vpnpack-frente
     rm -f /etc/systemd/system/vpnpack-*.service /etc/systemd/system/vpnpack-*.timer
     systemctl daemon-reload
     echo -e "${V}Panel desinstalado. Datos en $CONF y $BASE quedan como respaldo.${N}"
@@ -7978,6 +8736,9 @@ if [ "${1:-}" = "--accion" ]; then
         v2ray-desinstalar) v2ray_desinstalar ;;
         checkuser-instalar) checkuser_instalar ;;
         checkuser-desactivar) checkuser_desactivar ;;
+        frente-instalar) frente_instalar ;;
+        frente-desactivar) frente_desactivar ;;
+        frente-desinstalar) frente_desinstalar ;;
         *)
             echo "Accion desconocida: ${2:-}" >&2
             exit 2 ;;

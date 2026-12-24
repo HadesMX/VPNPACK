@@ -726,6 +726,41 @@ func (s *servidor) leerSecreto(archivo string) string {
 	return strings.TrimSpace(leerArchivo(s.cfg.path(archivo)))
 }
 
+var rePinSHA256 = regexp.MustCompile(`[0-9a-fA-F]{64}`)
+
+// frentePin pide el pin del certificado del frente 443 al propio
+// binario (/opt/vpnpack/frente pin). Solo se acepta un SHA-256 hex
+// de 64 caracteres: cualquier otra cosa que imprima el binario no
+// llega a la pagina. "" si el frente no esta instalado todavia.
+// El pin no es un secreto: es lo que se pega en V2Ray/Xray
+// (pinnedPeerCertSha256) para verificar el certificado autofirmado
+// con SNI libre.
+func (s *servidor) frentePin() string {
+	salida, err := s.cfg.run(filepath.Join(s.cfg.Base, "frente"),
+		"pin", "--conf", s.cfg.Conf, "--le-dir", s.cfg.LEDir)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(rePinSHA256.FindString(salida))
+}
+
+// frenteActivo: frente.conf es "443 1|0" (puerto y activo).
+func (s *servidor) frenteActivo() bool {
+	return campo(campos(s.cfg.path("frente.conf")), 1, "0") == "1"
+}
+
+// pinVisibleHTML muestra el pin completo con copiar (64 hex no
+// caben en el ancho del token normal).
+func pinVisibleHTML(pin string) string {
+	if pin == "" {
+		return "<span class=\"muted\">sin generar todavia (instala el Frente 443)</span>"
+	}
+	id := "pin" + tokenAleatorio(4)
+	return "<input id=\"" + id + "\" readonly value=\"" + esc(pin) +
+		"\" style=\"width:min(560px,100%)\"> " +
+		"<button class=\"suave\" type=\"button\" onclick=\"copiar('" + id + "')\">Copiar</button>"
+}
+
 // ---------- Estado del servidor ----------
 
 func (s *servidor) servicioActivo(unidad string) bool {
@@ -755,12 +790,14 @@ func (s *servidor) servicios() []servicio {
 	hy := campos(c.path("v2ray.hysteria"))
 	cu := campos(c.path("checkuser.conf"))
 	web := campos(c.path("webpanel.conf"))
+	frente := campos(c.path("frente.conf"))
 	salamander := campo(hy, 2, "-")
 	if salamander == "-" {
 		salamander = "sin token (clave por usuario)"
 	}
 	lista := []servicio{
 		{"OpenSSH", "ssh", "22", "sin token (usuario y contrasena SSH)", false},
+		{"Frente 443", "vpnpack-frente", campo(frente, 0, "443"), "sin token (SNI/Host libres; pin en Protocolos)", false},
 		{"SSL+Nginx", "stunnel4", campo(ssl, 0, "443"), "sin token (usuario y contrasena SSH)", false},
 		{"WebSocket", "vpnpack-ws", s.puertoPublico(ws), s.leerSecreto("ws.token"), false},
 		{"V2Ray/Xray", "xray", campo(v2, 0, "80"), "sin token (UUID/clave por usuario)", false},
@@ -782,6 +819,9 @@ func (s *servidor) servicios() []servicio {
 		lista[i].Activo = s.servicioActivo(lista[i].Unidad)
 		if lista[i].Nombre == "Hysteria2" {
 			lista[i].Activo = lista[i].Activo && hyActivo
+		}
+		if lista[i].Nombre == "Frente 443" {
+			lista[i].Activo = lista[i].Activo && s.frenteActivo()
 		}
 		if lista[i].Nombre == "OpenSSH" && !lista[i].Activo {
 			lista[i].Activo = s.servicioActivo("sshd")
@@ -1380,20 +1420,41 @@ func (s *servidor) v2rayEnlace(nombre, credencial, proto string) string {
 	if tls && dominio != "-" {
 		seguridad, sni, alpn = "tls", dominio, "http/1.1"
 	}
+	// Con el frente 443 activo, V2Ray entra por el frente: TLS
+	// con certificado autofirmado y SNI/Host libres en la app,
+	// asi que el enlace lleva el pin (pcs) para que Xray lo
+	// verifique sin depender del nombre. El SNI/Host del enlace
+	// es la direccion; el usuario los cambia por su bug-host y
+	// el pin sigue valiendo. Sin pin disponible va igual en TLS
+	// (la app puede fijarlo al conectar si se le permite).
+	pin := ""
+	if s.frenteActivo() {
+		puerto = campo(campos(s.cfg.path("frente.conf")), 0, "443")
+		seguridad, sni, alpn = "tls", direccion, "http/1.1"
+		pin = s.frentePin()
+	}
 	if proto == "vmess" {
 		tlsJSON := ""
 		if seguridad == "tls" {
 			tlsJSON = "tls"
 		}
-		jsonVMess, _ := json.Marshal(map[string]string{
+		camposVMess := map[string]string{
 			"v": "2", "ps": "VPNPACK-" + nombre, "add": direccion, "port": puerto,
 			"id": credencial, "aid": "0", "scy": "auto", "net": "ws", "type": "none",
-			"host": direccion, "path": "/vmess", "tls": tlsJSON, "sni": sni, "alpn": alpn})
+			"host": direccion, "path": "/vmess", "tls": tlsJSON, "sni": sni, "alpn": alpn}
+		if pin != "" {
+			camposVMess["pcs"] = pin
+		}
+		jsonVMess, _ := json.Marshal(camposVMess)
 		return "vmess://" + base64.StdEncoding.EncodeToString(jsonVMess)
 	}
 	if seguridad == "tls" {
-		return fmt.Sprintf("vless://%s@%s:%s?encryption=none&security=tls&type=ws&host=%s&path=%%2Fvless&sni=%s&alpn=http%%2F1.1#VPNPACK-%s",
-			credencial, direccion, puerto, direccion, sni, nombre)
+		enlace := fmt.Sprintf("vless://%s@%s:%s?encryption=none&security=tls&type=ws&host=%s&path=%%2Fvless&sni=%s&alpn=http%%2F1.1",
+			credencial, direccion, puerto, direccion, sni)
+		if pin != "" {
+			enlace += "&pcs=" + pin
+		}
+		return enlace + "#VPNPACK-" + nombre
 	}
 	return fmt.Sprintf("vless://%s@%s:%s?encryption=none&security=none&type=ws&host=%s&path=%%2Fvless#VPNPACK-%s",
 		credencial, direccion, puerto, direccion, nombre)
@@ -1419,6 +1480,9 @@ func (s *servidor) hV2Ray(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("</p><p>Token: <span class=\"muted\">sin token (UUID/clave por usuario)</span>")
 	if hyObfs != "-" && hyObfs != "" {
 		b.WriteString(" · Salamander: " + tokenVisibleHTML(hyObfs))
+	}
+	if s.frenteActivo() {
+		b.WriteString("</p><p class=\"muted\">Frente 443 activo: los enlaces VLESS/VMess salen por el 443 con TLS, pin (pcs) y SNI/Host libres en la app.")
 	}
 	b.WriteString("</p><p class=\"muted\">Instalar, dominio/TLS y puerto Hysteria2/Salamander: pestaña Protocolos o menu vpnpack.</p></div>")
 	b.WriteString("<div class=\"card\"><h2>Crear usuario</h2>" +
@@ -2041,6 +2105,18 @@ func (s *servidor) protocolos() []protocolo {
 		}
 	}
 	return []protocolo{
+		{ID: "frente", Nombre: "Frente 443", Unidad: "vpnpack-frente", Conf: "frente.conf", ActivoIdx: 1,
+			Puerto: func(s *servidor) string {
+				return campo(campos(s.cfg.path("frente.conf")), 0, "443")
+			},
+			SinToken: "sin token (SNI/Host libres en la app)",
+			AvisoDes: "Se quita el frente TLS 443; si se borra su certificado, al reinstalar el pin sera otro y habra que actualizarlo en V2Ray.",
+			Datos: func(s *servidor) string {
+				return "Frente TLS unico en el puerto " +
+					campo(campos(s.cfg.path("frente.conf")), 0, "443") +
+					" · SNI/Host libres en la app"
+			},
+			Formulario: func(ses *sesion) string { return "" }},
 		{ID: "ssl", Nombre: "SSL+Nginx (SSH)", Unidad: "stunnel4", Conf: "ssl.nginx", ActivoIdx: 3,
 			Puerto: func(s *servidor) string {
 				return campo(campos(s.cfg.path("ssl.nginx")), 0, "443")
@@ -2187,6 +2263,13 @@ func (s *servidor) hProtocolos(w http.ResponseWriter, r *http.Request) {
 		b.WriteString("<p>Puerto: <b>" + esc(p.Puerto(s)) + "</b></p>")
 		if p.Secreto != "" {
 			b.WriteString("<p>Token/clave: " + tokenVisibleHTML(s.leerSecreto(p.Secreto)) + "</p>")
+		} else if p.ID == "frente" {
+			b.WriteString("<p>Token: <span class=\"muted\">" + esc(p.SinToken) + "</span></p>" +
+				"<p>Pin del certificado (SHA-256) para V2Ray con SNI libre: " +
+				pinVisibleHTML(s.frentePin()) + "</p>" +
+				"<p class=\"muted\">En la app va en V2Ray, «Certificado fijado (SHA-256)»; " +
+				"con el frente activo el enlace VLESS/VMess generado ya lo lleva (pcs). " +
+				"Los demas protocolos no verifican el certificado.</p>")
 		} else if p.ID == "v2ray" {
 			_, _, hyObfs, _ := s.hysteriaConf()
 			b.WriteString("<p>Token: <span class=\"muted\">" + esc(p.SinToken) + "</span>")
@@ -2232,6 +2315,10 @@ func respuestasAccion(p protocolo, accion string, r *http.Request) (arg, stdin s
 	}
 	// instalar
 	switch p.ID {
+	case "frente":
+		// Sin campos: puerto 443 fijo y SNI/Host libres del
+		// lado de la app; el script no necesita respuestas.
+		return "", "", nil
 	case "ssl":
 		puerto, e := puertoValido(r.FormValue("puerto"))
 		if e != nil {
@@ -2321,7 +2408,10 @@ func (s *servidor) accionProtocolo(w http.ResponseWriter, r *http.Request, ses *
 			break
 		}
 	}
-	if p == nil || (accion != "instalar" && accion != "desactivar" && accion != "desinstalar" && accion != "rotar") {
+	if p == nil || (accion != "instalar" && accion != "desactivar" && accion != "desinstalar" && accion != "rotar") ||
+		(accion == "rotar" && p.Secreto == "") {
+		// Sin token no hay rotar: no se inventan acciones del
+		// script tipo frente-rotar o ssl-rotar.
 		redirErr(w, r, "/protocolos", errors.New("accion desconocida"))
 		return
 	}

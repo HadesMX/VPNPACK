@@ -6,7 +6,7 @@
 #     && bash install && vpnpack
 #
 # Los binarios Go (wsproxy, meek, h2, xless, wgws, tcp, udp,
-# dns, checkuser, webpanel) NO viajan en el repo de GitHub:
+# dns, checkuser, webpanel, frente) NO viajan en el repo de GitHub:
 # solo viaja su codigo fuente .go. Por eso, si los binarios no
 # vienen junto al instalador (ZIP/local), aqui se descargan los
 # .go y se compilan en esta VPS. Si ya vienen junto al
@@ -15,7 +15,7 @@ set -e
 MARCA="${MARCA:-VPNPACK}"
 REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"
 BASE="/opt/vpnpack"
-BINARIOS="wsproxy meek h2 xless wgws tcp udp dns checkuser webpanel"
+BINARIOS="wsproxy meek h2 xless wgws tcp udp dns checkuser webpanel frente"
 # El codigo usa any y sync/atomic tipado: necesita Go >= 1.19.
 # Ubuntu 22.04 trae Go 1.18 por apt, asi que si el Go del
 # sistema es viejo (o no hay), se baja el tarball oficial.
