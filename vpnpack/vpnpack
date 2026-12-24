@@ -4400,17 +4400,27 @@ proto_dns() {
 }
 
 # ---------------- V2Ray/Xray detras de Nginx ----------------
-# Compatible con la app X CLOUD: VMess/VLESS por WebSocket.
-# Xray escucha SOLO en 127.0.0.1 (puertos internos) y Nginx es la
-# puerta publica: /vless -> Xray VLESS, /vmess -> Xray VMess.
-# Registro: /etc/vpnpack/v2ray.db  ->  nombre:uuid:vence:protocolo
-# (registros viejos de 3 campos se leen como vless)
+# Compatible con la app X CLOUD: VMess/VLESS por WebSocket y
+# Hysteria2 directo por UDP (viene en el nucleo Xray oficial).
+# Para VMess/VLESS, Xray escucha SOLO en 127.0.0.1 (puertos
+# internos) y Nginx es la puerta publica: /vless y /vmess.
+# Hysteria2 escucha directo en su puerto UDP publico (defecto
+# 443), con SNI libre y Salamander opcional; no pasa por Nginx.
+# Registro: /etc/vpnpack/v2ray.db  ->  nombre:credencial:vence:protocolo
+# (credencial = UUID en VMess/VLESS, contrasena en Hysteria2;
+# registros viejos de 3 campos se leen como vless)
 # Puertos internos: /etc/vpnpack/v2ray.puertos -> "vless vmess"
 # Nginx: /etc/vpnpack/v2ray.nginx -> "puerto_publico dominio tls"
 # (dominio "-" = sin dominio; tls 1 = Let's Encrypt, 0 = sin TLS)
+# Hysteria2: /etc/vpnpack/v2ray.hysteria ->
+# "puerto_udp activo obfs_password_o_- sni_enlace_o_-" (600)
 DBV="$CONF/v2ray.db"
 PUERTOSV="$CONF/v2ray.puertos"
 NGINXV="$CONF/v2ray.nginx"
+HY_CONF="$CONF/v2ray.hysteria"
+HY_CRT="$CONF/hysteria.crt"
+HY_KEY="$CONF/hysteria.key"
+HY_PUERTO_DEFECTO=443
 XRAY_CONF="/usr/local/etc/xray/config.json"
 NGINX_SITIO="/etc/nginx/sites-available/vpnpack-v2ray"
 NGINX_ACTIVO="/etc/nginx/sites-enabled/vpnpack-v2ray"
@@ -4441,6 +4451,158 @@ nginx_v2ray_conf() { # imprime "puerto_publico dominio tls"
         fi ;;
     esac
     echo "$puerto $dominio $tls"
+}
+
+hysteria_conf() { # imprime "puerto_udp activo obfs sni"
+    local puerto="" activo="" obfs="" sni=""
+    if [ -f "$HY_CONF" ]; then
+        read -r puerto activo obfs sni < "$HY_CONF" 2>/dev/null
+    fi
+    case "$puerto" in ''|*[!0-9]*) puerto="$HY_PUERTO_DEFECTO" ;; esac
+    if [ "$puerto" -lt 1 ] || [ "$puerto" -gt 65535 ]; then
+        puerto="$HY_PUERTO_DEFECTO"
+    fi
+    case "$activo" in 1) ;; *) activo=0 ;; esac
+    [ -n "$obfs" ] || obfs="-"
+    [ -n "$sni" ] || sni="-"
+    echo "$puerto $activo $obfs $sni"
+}
+
+hysteria_activo() {
+    local puerto activo obfs sni
+    read -r puerto activo obfs sni <<EOF
+$(hysteria_conf)
+EOF
+    [ "$activo" = "1" ]
+}
+
+hysteria_puerto() {
+    local puerto activo obfs sni
+    read -r puerto activo obfs sni <<EOF
+$(hysteria_conf)
+EOF
+    echo "$puerto"
+}
+
+hysteria_guardar_conf() { # puerto activo obfs sni
+    mkdir -p "$CONF"
+    printf '%s %s %s %s\n' "$1" "$2" "${3:--}" "${4:--}" > "$HY_CONF.tmp"
+    chmod 600 "$HY_CONF.tmp"
+    mv "$HY_CONF.tmp" "$HY_CONF"
+    chmod 600 "$HY_CONF"
+}
+
+# Contrasenas Hysteria2/Salamander: sin espacios ni caracteres que
+# rompan la base (separada por :) ni el enlace. Salamander exige
+# al menos 4 bytes en Xray; pedimos lo mismo para la de usuario.
+hysteria_password_valida() {
+    [ "${#1}" -ge 4 ] && echo "$1" | grep -qE '^[A-Za-z0-9._~-]+$'
+}
+
+# Pregunta el puerto UDP de Hysteria2 hasta que este libre o lo
+# escuche el propio Xray. Avisa del choque con XUDP/XDNS/SlowDNS.
+# Imprime el puerto; avisos y prompt van a stderr.
+hysteria_elegir_puerto() { # defecto
+    local defecto="$1" puerto ocupantes udp_puertos udp_activo_hy
+    while true; do
+        read -rp "Puerto UDP Hysteria2 [$defecto]: " puerto
+        puerto="${puerto:-$defecto}"
+        case "$puerto" in ''|*[!0-9]*)
+            echo -e "${R}Puerto invalido.${N}" >&2; continue ;;
+        esac
+        if [ "$puerto" -lt 1 ] || [ "$puerto" -gt 65535 ]; then
+            echo -e "${R}Puerto fuera de rango.${N}" >&2; continue
+        fi
+        ocupantes=$(puerto_ocupantes_udp "$puerto")
+        if [ -n "$ocupantes" ] \
+           && echo "$ocupantes" | grep -qv 'xray'; then
+            if echo "$ocupantes" | grep -q 'vpnpack-udp'; then
+                echo -e "${A}El puerto $puerto/udp lo usa $UDP_NOMBRE; desactivalo o elige otro.${N}" >&2
+            elif [ "$puerto" = "53" ]; then
+                echo -e "${A}El puerto 53/udp lo usa otro servicio (puede ser $DNS_NOMBRE, SlowDNS/dnstt o el DNS del sistema); elige otro.${N}" >&2
+            else
+                echo -e "${A}El puerto $puerto/udp lo usa otro servicio; elige otro.${N}" >&2
+            fi
+            defecto="$puerto"; continue
+        fi
+        # Aunque no este escuchando ahora, si XUDP esta activado en
+        # ese puerto chocarian al arrancar los dos.
+        read -r udp_puertos udp_activo_hy <<EOF
+$(udp_conf)
+EOF
+        if [ "$udp_activo_hy" = "1" ]; then
+            case ",$udp_puertos," in *",$puerto,"*)
+                echo -e "${A}$UDP_NOMBRE esta activado en $puerto/udp; desactivalo o elige otro puerto.${N}" >&2
+                defecto="$puerto"; continue ;;
+            esac
+        fi
+        if [ "$puerto" = "53" ] && dns_activo; then
+            echo -e "${A}$DNS_NOMBRE esta activado en 53/udp; elige otro puerto.${N}" >&2
+            defecto="$puerto"; continue
+        fi
+        echo "$puerto"; return 0
+    done
+}
+
+# Certificado para Hysteria2: si ya hay dominio con TLS y
+# certificado Let's Encrypt, se usa ese; si no, autofirmado propio
+# (SNI libre: rejectUnknownSni queda en false y el enlace lleva
+# el pin SHA-256 para que X CLOUD lo acepte).
+# Imprime "certificado clave tipo dominio" (tipo: letsencrypt|autofirmado).
+hysteria_certificados() {
+    local puerto dominio tls sni_conf obfs activo_hy puerto_hy san
+    read -r puerto dominio tls <<EOF
+$(nginx_v2ray_conf)
+EOF
+    if [ "$tls" = "1" ] && [ "$dominio" != "-" ] \
+       && [ -f "/etc/letsencrypt/live/$dominio/fullchain.pem" ] \
+       && [ -f "/etc/letsencrypt/live/$dominio/privkey.pem" ]; then
+        echo "/etc/letsencrypt/live/$dominio/fullchain.pem /etc/letsencrypt/live/$dominio/privkey.pem letsencrypt $dominio"
+        return 0
+    fi
+    mkdir -p "$CONF"
+    if [ ! -f "$HY_CRT" ] || [ ! -f "$HY_KEY" ]; then
+        command -v openssl >/dev/null 2>&1 || return 1
+        read -r puerto_hy activo_hy obfs sni_conf <<EOF
+$(hysteria_conf)
+EOF
+        if [ "$sni_conf" != "-" ]; then
+            san="$sni_conf"
+        elif [ "$dominio" != "-" ]; then
+            san="$dominio"
+        else
+            san="vpnpack.local"
+        fi
+        openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+            -keyout "$HY_KEY" -out "$HY_CRT" \
+            -subj "/CN=$san" -addext "subjectAltName=DNS:$san" \
+            2>/dev/null || return 1
+    fi
+    chmod 644 "$HY_CRT"; chmod 600 "$HY_KEY"
+    echo "$HY_CRT $HY_KEY autofirmado $dominio"
+}
+
+# SNI que lleva el enlace: el configurado, si no el dominio de
+# V2Ray, si no vpnpack.local (el servidor acepta cualquier SNI;
+# en la app se puede cambiar por el que quieras).
+hysteria_sni_enlace() {
+    local puerto activo obfs sni puerto_nginx dominio tls
+    read -r puerto activo obfs sni <<EOF
+$(hysteria_conf)
+EOF
+    if [ "$sni" != "-" ]; then echo "$sni"; return 0; fi
+    read -r puerto_nginx dominio tls <<EOF
+$(nginx_v2ray_conf)
+EOF
+    if [ "$dominio" != "-" ]; then echo "$dominio"; else echo "vpnpack.local"; fi
+}
+
+# Pin SHA-256 del certificado en hex minuscula, formato pcs de
+# X CLOUD / pinnedPeerCertSha256 de Xray. Vacio si no se puede.
+hysteria_pin() { # certificado
+    command -v openssl >/dev/null 2>&1 || return 0
+    openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null \
+        | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f'
 }
 
 xray_instalado() { command -v xray >/dev/null 2>&1; }
@@ -4552,26 +4714,36 @@ EOF
     nginx -t >/dev/null 2>&1
 }
 
-# Regenera config.json con los clientes vigentes de ambos protocolos.
+# Regenera config.json con los clientes vigentes de VMess, VLESS
+# y Hysteria2. Valida con xray run -test antes de aplicar y
+# revierte a la config anterior si no valida o Xray no reinicia.
 # Solo reinicia Xray si esta instalado y activo.
 xray_regenerar() {
-    local pv pm hoy clientes_vless="" clientes_vmess="" sep_v="" sep_m=""
-    local nombre uuid vence proto inbounds=""
+    local pv pm hoy clientes_vless="" clientes_vmess="" clientes_hy=""
+    local sep_v="" sep_m="" sep_h="" nombre credencial vence proto inbounds=""
+    local hy_puerto hy_activo hy_obfs hy_sni hy_cert hy_clave hy_tipo hy_dominio
+    local hy_finalmask="" respaldo_xray=""
     read -r pv pm <<EOF
 $(xray_puertos)
 EOF
+    read -r hy_puerto hy_activo hy_obfs hy_sni <<EOF
+$(hysteria_conf)
+EOF
     hoy=$(date +%F)
     mkdir -p "$CONF" "$(dirname "$XRAY_CONF")"
-    touch "$DBV"
-    while IFS=: read -r nombre uuid vence proto; do
-        [ -n "$nombre" ] && [ -n "$uuid" ] || continue
+    touch "$DBV"; chmod 600 "$DBV"
+    while IFS=: read -r nombre credencial vence proto; do
+        [ -n "$nombre" ] && [ -n "$credencial" ] || continue
         [ "$vence" \> "$hoy" ] || [ "$vence" = "$hoy" ] || continue
         proto=$(echo "${proto:-vless}" | tr 'A-Z' 'a-z')
         if [ "$proto" = "vmess" ]; then
-            clientes_vmess="${clientes_vmess}${sep_m}{\"id\":\"$uuid\",\"alterId\":0,\"email\":\"$nombre\"}"
+            clientes_vmess="${clientes_vmess}${sep_m}{\"id\":\"$credencial\",\"alterId\":0,\"email\":\"$nombre\"}"
             sep_m=","
+        elif [ "$proto" = "hysteria2" ]; then
+            clientes_hy="${clientes_hy}${sep_h}{\"auth\":\"$credencial\",\"email\":\"$nombre\"}"
+            sep_h=","
         else
-            clientes_vless="${clientes_vless}${sep_v}{\"id\":\"$uuid\",\"email\":\"$nombre\"}"
+            clientes_vless="${clientes_vless}${sep_v}{\"id\":\"$credencial\",\"email\":\"$nombre\"}"
             sep_v=","
         fi
     done < "$DBV"
@@ -4579,6 +4751,22 @@ EOF
     # /vless y /vmess de Nginx existan; solo en 127.0.0.1, WebSocket.
     inbounds="{\"tag\":\"vless-in\",\"listen\":\"127.0.0.1\",\"port\":$pv,\"protocol\":\"vless\",\"settings\":{\"clients\":[$clientes_vless],\"decryption\":\"none\"},\"streamSettings\":{\"network\":\"ws\",\"security\":\"none\",\"wsSettings\":{\"path\":\"/vless\"}}}"
     inbounds="${inbounds},{\"tag\":\"vmess-in\",\"listen\":\"127.0.0.1\",\"port\":$pm,\"protocol\":\"vmess\",\"settings\":{\"clients\":[$clientes_vmess]},\"streamSettings\":{\"network\":\"ws\",\"security\":\"none\",\"wsSettings\":{\"path\":\"/vmess\"}}}"
+    # Hysteria2 solo si esta activado: UDP directo, TLS con
+    # certificado Let's Encrypt si ya hay dominio o autofirmado,
+    # SNI libre (rejectUnknownSni false) y Salamander opcional.
+    if [ "$hy_activo" = "1" ]; then
+        if ! read -r hy_cert hy_clave hy_tipo hy_dominio <<EOF
+$(hysteria_certificados)
+EOF
+        then
+            echo -e "${R}No se pudo preparar el certificado de Hysteria2; config sin cambios.${N}"
+            return 1
+        fi
+        if [ "$hy_obfs" != "-" ]; then
+            hy_finalmask=",\"finalmask\":{\"udp\":[{\"type\":\"salamander\",\"settings\":{\"password\":\"$hy_obfs\"}}]}"
+        fi
+        inbounds="${inbounds},{\"tag\":\"hysteria-in\",\"port\":$hy_puerto,\"protocol\":\"hysteria\",\"settings\":{\"version\":2,\"users\":[$clientes_hy]},\"streamSettings\":{\"network\":\"hysteria\",\"security\":\"tls\",\"tlsSettings\":{\"alpn\":[\"h3\"],\"rejectUnknownSni\":false,\"certificates\":[{\"certificateFile\":\"$hy_cert\",\"keyFile\":\"$hy_clave\"}]},\"hysteriaSettings\":{\"version\":2}$hy_finalmask}}"
+    fi
     cat > "$XRAY_CONF.tmp" <<EOF
 {"log":{"loglevel":"warning"},
 "inbounds":[$inbounds],
@@ -4592,13 +4780,21 @@ EOF
             return 1
         fi
     fi
+    [ -f "$XRAY_CONF" ] && respaldo_xray=$(cat "$XRAY_CONF")
     mv "$XRAY_CONF.tmp" "$XRAY_CONF"
     if xray_instalado && systemctl is-active --quiet xray 2>/dev/null; then
-        systemctl restart xray
+        if ! systemctl restart xray; then
+            echo -e "${R}Xray no reinicio; revirtiendo a la config anterior.${N}"
+            if [ -n "$respaldo_xray" ]; then
+                printf '%s\n' "$respaldo_xray" > "$XRAY_CONF"
+                systemctl restart xray 2>/dev/null
+            fi
+            return 1
+        fi
     fi
 }
 
-v2ray_enlace() { # nombre uuid protocolo (via Nginx, WebSocket)
+v2ray_enlace() { # nombre credencial protocolo
     local nombre="$1" uuid="$2" proto="$3"
     local puerto dominio tls direccion host sni="" alpn="" seguridad json
     read -r puerto dominio tls <<EOF
@@ -4608,6 +4804,33 @@ EOF
         direccion=$(ip_publica); host="$direccion"
     else
         direccion="$dominio"; host="$dominio"
+    fi
+    if [ "$proto" = "hysteria2" ]; then
+        # Enlace para X CLOUD: sni libre (editable en la app),
+        # obfs Salamander si esta activo y pcs con el pin del
+        # certificado cuando es autofirmado o el SNI no es el
+        # dominio del certificado Let's Encrypt.
+        local hy_puerto hy_activo hy_obfs hy_sni_conf hy_cert hy_clave
+        local hy_tipo hy_dominio enlace pin
+        read -r hy_puerto hy_activo hy_obfs hy_sni_conf <<EOF
+$(hysteria_conf)
+EOF
+        sni=$(hysteria_sni_enlace)
+        enlace="hysteria2://$uuid@$direccion:$hy_puerto?sni=$sni"
+        if [ "$hy_obfs" != "-" ]; then
+            enlace="${enlace}&obfs=salamander&obfs-password=$hy_obfs"
+        fi
+        if read -r hy_cert hy_clave hy_tipo hy_dominio <<EOF
+$(hysteria_certificados)
+EOF
+        then
+            if [ "$hy_tipo" != "letsencrypt" ] || [ "$sni" != "$hy_dominio" ]; then
+                pin=$(hysteria_pin "$hy_cert")
+                [ -n "$pin" ] && enlace="${enlace}&pcs=$pin"
+            fi
+        fi
+        echo "${enlace}#$MARCA-$nombre"
+        return 0
     fi
     if [ "$tls" = "1" ] && [ "$dominio" != "-" ]; then
         seguridad="tls"; sni="$dominio"; alpn="http/1.1"
@@ -4631,10 +4854,120 @@ v2ray_buscar() { # nombre -> linea del registro o vacio
     grep "^$1:" "$DBV" 2>/dev/null | head -1
 }
 
-v2ray_guardar() { # nombre uuid vence protocolo
+v2ray_guardar() { # nombre credencial vence protocolo
     touch "$DBV"
     grep -v "^$1:" "$DBV" > "$DBV.tmp" 2>/dev/null; mv "$DBV.tmp" "$DBV"
     echo "$1:$2:$3:$4" >> "$DBV"
+    chmod 600 "$DBV"
+}
+
+# Respaldo de la base de usuarios, la config Hysteria2 y la
+# config de Xray, para revertir si la regeneracion no valida.
+v2ray_respaldo_guardar() { # directorio
+    mkdir -p "$1"
+    [ -f "$DBV" ] && cp -a "$DBV" "$1/db"
+    [ -f "$HY_CONF" ] && cp -a "$HY_CONF" "$1/hyconf"
+    [ -f "$XRAY_CONF" ] && cp -a "$XRAY_CONF" "$1/xrayconf"
+    return 0
+}
+
+v2ray_respaldo_restaurar() { # directorio
+    if [ -f "$1/db" ]; then cp -a "$1/db" "$DBV"; else rm -f "$DBV"; fi
+    if [ -f "$1/hyconf" ]; then cp -a "$1/hyconf" "$HY_CONF"; else rm -f "$HY_CONF"; fi
+    if [ -f "$1/xrayconf" ]; then cp -a "$1/xrayconf" "$XRAY_CONF"; fi
+    [ -f "$DBV" ] && chmod 600 "$DBV"
+    [ -f "$HY_CONF" ] && chmod 600 "$HY_CONF"
+    return 0
+}
+
+# Configura Hysteria2: puerto UDP, activar/desactivar,
+# Salamander opcional y SNI del enlace. Revierte si Xray no valida.
+hysteria_configurar() {
+    local puerto0 activo0 obfs0 sni0 puerto activo obfs sni r respaldo
+    read -r puerto0 activo0 obfs0 sni0 <<EOF
+$(hysteria_conf)
+EOF
+    echo -e "${B}Hysteria2${N} (UDP directo con Xray, sin Nginx, SNI libre)"
+    echo "Viene en el nucleo Xray oficial; no se instala otro servidor."
+    if [ "$activo0" = "1" ]; then
+        echo "Estado: activado en el puerto $puerto0/udp."
+    else
+        echo "Estado: desactivado."
+    fi
+    if [ "$obfs0" != "-" ]; then
+        echo "Salamander: activado."
+    else
+        echo "Salamander: desactivado."
+    fi
+    echo "Certificado: Let's Encrypt si ya hay dominio con TLS;"
+    echo "si no, autofirmado y el enlace lleva el pin (pcs)."
+    echo
+    puerto=$(hysteria_elegir_puerto "$puerto0")
+    if [ "$activo0" = "1" ]; then
+        read -rp "Activar Hysteria2? (s/n) [s]: " r
+        case "$r" in n|N) activo=0 ;; *) activo=1 ;; esac
+    else
+        read -rp "Activar Hysteria2? (s/n) [s]: " r
+        case "$r" in n|N) activo=0 ;; *) activo=1 ;; esac
+    fi
+    obfs="$obfs0"
+    if [ "$obfs0" != "-" ]; then
+        read -rp "Salamander (ofuscacion)? (s/n) [s]: " r
+        case "$r" in n|N) obfs="-" ;; esac
+    else
+        read -rp "Salamander (ofuscacion)? (s/n) [n]: " r
+        case "$r" in s|S) obfs="" ;; *) obfs="-" ;; esac
+    fi
+    if [ "$obfs" != "-" ]; then
+        local nueva=""
+        if [ -n "$obfs" ]; then
+            read -rsp "Contrasena Salamander (vacia = conservar la actual): " nueva; echo
+        else
+            read -rsp "Contrasena Salamander (vacia = generar una): " nueva; echo
+        fi
+        if [ -n "$nueva" ]; then
+            if ! hysteria_password_valida "$nueva"; then
+                echo -e "${R}Contrasena invalida: minimo 4 caracteres, solo letras, numeros y . _ ~ -${N}"
+                pausa; return
+            fi
+            obfs="$nueva"
+        elif [ -z "$obfs" ]; then
+            obfs=$(tcp_generar_pass)
+        fi
+    fi
+    sni="$sni0"
+    if [ "$sni0" = "-" ]; then
+        read -rp "SNI del enlace (vacio = dominio o vpnpack.local; en la app es libre): " r
+    else
+        read -rp "SNI del enlace [$sni0] (vacio = conservar; '-' = automatico): " r
+    fi
+    if [ -n "$r" ]; then sni="$r"; fi
+    if [ "$sni" != "-" ] \
+       && ! echo "$sni" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'; then
+        echo -e "${R}SNI invalido (debe ser un dominio).${N}"; pausa; return
+    fi
+    respaldo=$(mktemp -d)
+    v2ray_respaldo_guardar "$respaldo"
+    hysteria_guardar_conf "$puerto" "$activo" "$obfs" "$sni"
+    if ! xray_regenerar; then
+        v2ray_respaldo_restaurar "$respaldo"
+        rm -rf "$respaldo"
+        echo -e "${R}Hysteria2 sin cambios (config anterior conservada).${N}"
+        pausa; return
+    fi
+    rm -rf "$respaldo"
+    if [ "$activo" = "1" ]; then
+        abrir_puerto "$puerto/udp"
+        echo -e "${V}Listo: Hysteria2 en el puerto $puerto/udp, SNI libre.${N}"
+        echo "Abre tambien el puerto $puerto/udp en el firewall de tu"
+        echo "proveedor (AWS, etc.) si lo tiene cerrado."
+        if [ "$obfs" != "-" ]; then
+            echo "Salamander activado: los enlaces llevan obfs-password."
+        fi
+    else
+        echo -e "${A}Hysteria2 desactivado (usuarios guardados).${N}"
+    fi
+    pausa
 }
 
 # Instala/activa Xray + Nginx, o reconfigura puerto/dominio/TLS.
@@ -4649,9 +4982,9 @@ EOF
     read -r puerto dominio tls <<EOF
 $(nginx_v2ray_conf)
 EOF
-    echo -e "${B}V2Ray/Xray detras de Nginx${N} (WebSocket, compatible X CLOUD)"
-    echo "Xray escucha solo en 127.0.0.1:$pv (VLESS) y 127.0.0.1:$pm (VMess)."
-    echo "Nginx es la puerta publica: /vless y /vmess."
+    echo -e "${B}V2Ray/Xray + Nginx${N} (compatible X CLOUD)"
+    echo "VMess/VLESS: Xray solo en 127.0.0.1:$pv/$pm, Nginx puerta publica /vless y /vmess."
+    echo "Hysteria2: UDP directo en su puerto (defecto 443), sin Nginx, SNI libre."
     echo "Con dominio y TLS el puerto por defecto es 443; sin TLS, 80."
     echo
     local puerto_guardado="$puerto" tls_guardado="$tls" habia_nginxv=0
@@ -4685,7 +5018,7 @@ EOF
     echo "Puerto publico de Nginx:"
     puerto=$(v2ray_elegir_puerto "$defecto" "$pv" "$pm")
 
-    instalar_paquetes curl unzip nginx
+    instalar_paquetes curl unzip nginx openssl
     if ! xray_instalado; then
         local tmp; tmp=$(mktemp -d)
         curl -L -o "$tmp/xray.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
@@ -4795,6 +5128,7 @@ EOF
     fi
 
     abrir_puerto "$puerto/tcp"
+    if hysteria_activo; then abrir_puerto "$(hysteria_puerto)/udp"; fi
     systemctl daemon-reload
     systemctl enable --now xray; systemctl restart xray
     systemctl enable --now nginx
@@ -4822,6 +5156,9 @@ EOF
         echo -e "${V}Listo: Nginx :$puerto sin TLS -> Xray interno.${N}"
         echo -e "${A}Enlaces type=ws, security=none (sin dominio/certificado).${N}"
     fi
+    if hysteria_activo; then
+        echo "Hysteria2 directo en el puerto $(hysteria_puerto)/udp, SNI libre."
+    fi
     pausa
 }
 
@@ -4847,7 +5184,8 @@ v2ray_desactivar() {
 }
 
 v2ray_crear() {
-    local nombre dias proto op uuid vence
+    local nombre dias proto op credencial vence respaldo r
+    local hy_puerto hy_activo hy_obfs hy_sni
     read -rp "Nombre del usuario: " nombre
     if ! echo "$nombre" | grep -qE '^[A-Za-z0-9_.-]+$'; then
         echo -e "${R}Nombre invalido (letras, numeros, _ . -).${N}"; pausa; return
@@ -4855,51 +5193,113 @@ v2ray_crear() {
     if [ -n "$(v2ray_buscar "$nombre")" ]; then
         echo -e "${R}Ya existe ese usuario.${N}"; pausa; return
     fi
-    echo "Protocolo: 1) VMess  2) VLESS"
+    echo "Protocolo: 1) VMess  2) VLESS  3) Hysteria2"
     read -rp "Opcion [2]: " op
-    if [ "$op" = "1" ]; then proto="vmess"; else proto="vless"; fi
+    case "$op" in
+        1) proto="vmess" ;;
+        3) proto="hysteria2" ;;
+        *) proto="vless" ;;
+    esac
     read -rp "Dias de vigencia [30]: " dias; dias="${dias:-30}"
     case "$dias" in ''|*[!0-9]*|0) echo -e "${R}Dias invalidos.${N}"; pausa; return ;; esac
-    uuid=$(cat /proc/sys/kernel/random/uuid)
     vence=$(date -d "+$dias days" +%F)
-    v2ray_guardar "$nombre" "$uuid" "$vence" "$proto"
-    xray_regenerar
+    respaldo=$(mktemp -d)
+    v2ray_respaldo_guardar "$respaldo"
+    if [ "$proto" = "hysteria2" ]; then
+        read -rsp "Contrasena Hysteria2 (vacia = generar una): " credencial; echo
+        if [ -z "$credencial" ]; then
+            credencial=$(tcp_generar_pass)
+        elif ! hysteria_password_valida "$credencial"; then
+            rm -rf "$respaldo"
+            echo -e "${R}Contrasena invalida: minimo 4 caracteres, solo letras, numeros y . _ ~ -${N}"
+            pausa; return
+        fi
+        read -r hy_puerto hy_activo hy_obfs hy_sni <<EOF
+$(hysteria_conf)
+EOF
+        if [ "$hy_activo" != "1" ]; then
+            echo "Hysteria2 estaba desactivado; se activa con este usuario."
+            hy_puerto=$(hysteria_elegir_puerto "$hy_puerto")
+            if [ "$hy_obfs" = "-" ]; then
+                read -rp "Salamander (ofuscacion)? (s/n) [n]: " r
+                case "$r" in
+                    s|S)
+                        read -rsp "Contrasena Salamander (vacia = generar una): " hy_obfs; echo
+                        if [ -z "$hy_obfs" ]; then
+                            hy_obfs=$(tcp_generar_pass)
+                        elif ! hysteria_password_valida "$hy_obfs"; then
+                            rm -rf "$respaldo"
+                            echo -e "${R}Contrasena Salamander invalida: minimo 4 caracteres, solo letras, numeros y . _ ~ -${N}"
+                            pausa; return
+                        fi ;;
+                esac
+            fi
+            hysteria_guardar_conf "$hy_puerto" 1 "$hy_obfs" "$hy_sni"
+        fi
+    else
+        credencial=$(cat /proc/sys/kernel/random/uuid)
+    fi
+    v2ray_guardar "$nombre" "$credencial" "$vence" "$proto"
+    if ! xray_regenerar; then
+        v2ray_respaldo_restaurar "$respaldo"
+        rm -rf "$respaldo"
+        echo -e "${R}No se creo el usuario (config anterior conservada).${N}"
+        pausa; return
+    fi
+    rm -rf "$respaldo"
+    if [ "$proto" = "hysteria2" ]; then
+        abrir_puerto "$(hysteria_puerto)/udp"
+    fi
     echo -e "${V}Creado:${N} $nombre  protocolo $proto  vence $vence"
     echo "Enlace:"
-    v2ray_enlace "$nombre" "$uuid" "$proto"
+    v2ray_enlace "$nombre" "$credencial" "$proto"
     pausa
 }
 
 v2ray_borrar() {
-    local nombre
+    local nombre respaldo
     read -rp "Usuario a borrar: " nombre
     if [ -z "$(v2ray_buscar "$nombre")" ]; then
         echo -e "${R}No existe.${N}"; pausa; return
     fi
+    respaldo=$(mktemp -d)
+    v2ray_respaldo_guardar "$respaldo"
     grep -v "^$nombre:" "$DBV" > "$DBV.tmp" 2>/dev/null; mv "$DBV.tmp" "$DBV"
-    xray_regenerar
+    chmod 600 "$DBV"
+    if ! xray_regenerar; then
+        v2ray_respaldo_restaurar "$respaldo"
+        rm -rf "$respaldo"
+        echo -e "${R}No se borro el usuario (config anterior conservada).${N}"
+        pausa; return
+    fi
+    rm -rf "$respaldo"
     echo -e "${V}Borrado $nombre${N}"; pausa
 }
 
 v2ray_listar() {
-    local nombre uuid vence proto hoy estado
-    hoy=$(date +%F); touch "$DBV"
-    printf "${B}%-16s %-7s %-12s %-10s %s${N}\n" "Usuario" "Proto" "Vence" "UUID" "Estado"
-    while IFS=: read -r nombre uuid vence proto; do
+    local nombre credencial vence proto hoy estado id_corto
+    hoy=$(date +%F); touch "$DBV"; chmod 600 "$DBV"
+    printf "${B}%-16s %-10s %-12s %-10s %s${N}\n" "Usuario" "Proto" "Vence" "ID/clave" "Estado"
+    while IFS=: read -r nombre credencial vence proto; do
         [ -n "$nombre" ] || continue
         proto="${proto:-vless}"
         if [ "$vence" \> "$hoy" ] || [ "$vence" = "$hoy" ]; then estado="vigente"; else estado="vencido"; fi
-        printf "%-16s %-7s %-12s %-10s %s\n" "$nombre" "$proto" "$vence" "$(echo "$uuid" | cut -c1-8)" "$estado"
+        if [ "$proto" = "hysteria2" ]; then
+            id_corto="********"
+        else
+            id_corto=$(echo "$credencial" | cut -c1-8)
+        fi
+        printf "%-16s %-10s %-12s %-10s %s\n" "$nombre" "$proto" "$vence" "$id_corto" "$estado"
     done < "$DBV"
     pausa
 }
 
 v2ray_renovar() {
-    local nombre dias linea uuid vence proto base hoy nuevo
+    local nombre dias linea credencial vence proto base hoy nuevo respaldo
     read -rp "Usuario: " nombre
     linea=$(v2ray_buscar "$nombre")
     if [ -z "$linea" ]; then echo -e "${R}No existe.${N}"; pausa; return; fi
-    uuid=$(echo "$linea" | cut -d: -f2)
+    credencial=$(echo "$linea" | cut -d: -f2)
     vence=$(echo "$linea" | cut -d: -f3)
     proto=$(echo "$linea" | cut -d: -f4); proto="${proto:-vless}"
     read -rp "Dias a extender [30]: " dias; dias="${dias:-30}"
@@ -4907,8 +5307,16 @@ v2ray_renovar() {
     hoy=$(date +%F)
     if [ "$vence" \> "$hoy" ]; then base="$vence"; else base="$hoy"; fi
     nuevo=$(date -d "$base +$dias days" +%F)
-    v2ray_guardar "$nombre" "$uuid" "$nuevo" "$proto"
-    xray_regenerar
+    respaldo=$(mktemp -d)
+    v2ray_respaldo_guardar "$respaldo"
+    v2ray_guardar "$nombre" "$credencial" "$nuevo" "$proto"
+    if ! xray_regenerar; then
+        v2ray_respaldo_restaurar "$respaldo"
+        rm -rf "$respaldo"
+        echo -e "${R}No se renovo el usuario (config anterior conservada).${N}"
+        pausa; return
+    fi
+    rm -rf "$respaldo"
     echo -e "${V}Renovado:${N} $nombre ($proto) vence $nuevo"
     pausa
 }
@@ -4927,24 +5335,32 @@ v2ray_ver_enlace() {
 }
 
 v2ray_limpiar_vencidos() {
-    local nombre uuid vence proto hoy n=0
+    local nombre credencial vence proto hoy n=0 respaldo
     hoy=$(date +%F); touch "$DBV"
+    respaldo=$(mktemp -d)
+    v2ray_respaldo_guardar "$respaldo"
     : > "$DBV.tmp"
-    while IFS=: read -r nombre uuid vence proto; do
+    while IFS=: read -r nombre credencial vence proto; do
         [ -n "$nombre" ] || continue
         if [ "$vence" \> "$hoy" ] || [ "$vence" = "$hoy" ]; then
-            echo "$nombre:$uuid:$vence:${proto:-vless}" >> "$DBV.tmp"
+            echo "$nombre:$credencial:$vence:${proto:-vless}" >> "$DBV.tmp"
         else
             echo "Eliminado vencido: $nombre"; n=$((n + 1))
         fi
     done < "$DBV"
-    mv "$DBV.tmp" "$DBV"
-    xray_regenerar
+    mv "$DBV.tmp" "$DBV"; chmod 600 "$DBV"
+    if ! xray_regenerar; then
+        v2ray_respaldo_restaurar "$respaldo"
+        rm -rf "$respaldo"
+        echo -e "${R}No se eliminaron vencidos (config anterior conservada).${N}"
+        pausa; return
+    fi
+    rm -rf "$respaldo"
     echo -e "${V}Listo, $n vencido(s) eliminado(s).${N}"; pausa
 }
 
 proto_xray() {
-    local op r pv pm puerto dominio tls
+    local op r pv pm puerto dominio tls hy_puerto hy_activo hy_obfs hy_sni
     if ! xray_instalado || ! nginx_instalado; then
         echo -e "${A}Xray/Nginx no esta instalado todavia.${N}"
         read -rp "Instalarlo ahora? (s/n): " r
@@ -4970,14 +5386,25 @@ EOF
             printf " ${A}Sin dominio: Nginx sin TLS en puerto %s · security=none${N}
 " "$puerto"
         fi
-        printf " ${G}Xray interno 127.0.0.1:%s VLESS · 127.0.0.1:%s VMess${N}
-
-" "$pv" "$pm"
+        printf " ${G}Xray interno 127.0.0.1:%s VLESS · 127.0.0.1:%s VMess${N}\n" "$pv" "$pm"
+        read -r hy_puerto hy_activo hy_obfs hy_sni <<EOF
+$(hysteria_conf)
+EOF
+        if [ "$hy_activo" = "1" ]; then
+            if [ "$hy_obfs" != "-" ]; then
+                printf " ${G}Hysteria2 UDP :%s · SNI libre · Salamander${N}\n\n" "$hy_puerto"
+            else
+                printf " ${G}Hysteria2 UDP :%s · SNI libre · sin Salamander${N}\n\n" "$hy_puerto"
+            fi
+        else
+            printf " ${A}Hysteria2 desactivado (puerto UDP %s)${N}\n\n" "$hy_puerto"
+        fi
         opciones 1 "Crear usuario"        2 "Borrar usuario"
         opciones 3 "Listar usuarios"      4 "Renovar/extender dias"
         opciones 5 "Ver enlace"           6 "Eliminar vencidos"
         opciones 7 "Instalar/activar"     8 "Desactivar"
-        opciones 9 "Puerto/dominio/TLS"   0 "Volver"
+        opciones 9 "Puerto/dominio/TLS"   10 "Hysteria2 puerto/obfs"
+        opciones 0 "Volver"
         echo
         read -rp "► Elige una opción: " op
         case "$op" in
@@ -4986,6 +5413,7 @@ EOF
             5) v2ray_ver_enlace;;   6) v2ray_limpiar_vencidos;;
             7|9) v2ray_instalar;;
             8) v2ray_desactivar;;
+            10) hysteria_configurar;;
             0) return;;
         esac
     done

@@ -24,8 +24,11 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   (cierra sesiones que pasen el limite y bloquea vencidos).
 - **Protocolos** (instalar/activar/desactivar/cambiar puerto, systemd):
   OpenSSH, SSL/TLS+Nginx (SNI libre), WebSocket (detras de Nginx por ruta
-  propia con token secreto, compatible X CLOUD), V2Ray/Xray (VMess y VLESS,
-  entrega el enlace), MEEKTLS (POST dentro de TLS detras de Nginx, ruta
+  propia con token secreto, compatible X CLOUD), V2Ray/Xray (VMess, VLESS
+  y Hysteria2 con usuarios, vencimiento y enlace; Hysteria2 va directo
+  por UDP 443 por defecto, SNI libre, certificado Let's Encrypt si ya
+  hay dominio o autofirmado con pin en el enlace, Salamander opcional),
+  MEEKTLS (POST dentro de TLS detras de Nginx, ruta
   `/meektls` con token secreto, SNI y Host libres), XH2 (un solo stream
   HTTP/2 POST detras de Nginx, ruta `/xh2` con token secreto, parece
   streaming `video/mp2t`, SNI, Host y User-Agent libres), XTCP (TCP crudo propio,
