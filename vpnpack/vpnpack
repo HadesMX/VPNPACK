@@ -25,6 +25,14 @@ MEEK_TOKEN="$CONF/meek.token"
 MEEKTLS_PEM="$CONF/meektls.pem"
 MEEKTLS_SITIO="/etc/nginx/sites-available/vpnpack-meektls"
 MEEKTLS_ACTIVO_SITIO="/etc/nginx/sites-enabled/vpnpack-meektls"
+# XH2 detras de Nginx: un stream HTTP/2 POST (video/mp2t) con
+# token; Nginx deriva la ruta con grpcs al binario local.
+# SNI, Host y User-Agent libres (server_name _ / default).
+XH2_CONF="$CONF/xh2.nginx"
+H2_TOKEN="$CONF/h2.token"
+XH2_PEM="$CONF/xh2.pem"
+XH2_SITIO="/etc/nginx/sites-available/vpnpack-xh2"
+XH2_ACTIVO_SITIO="/etc/nginx/sites-enabled/vpnpack-xh2"
 # XTCP (TCP crudo propio): sin SNI/Host/payload, solo contrasena.
 # Escucha directo en sus puertos publicos (defecto 8080 y 90), sin Nginx.
 # Nombre visible facil de cambiar: TCP_NOMBRE (el binario, el
@@ -180,6 +188,19 @@ celda_meektls() {
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "MEEKTLS" "$texto_puerto"
 }
 
+# XH2 va detras de Nginx: ON si el servidor y Nginx estan
+# activos; puerto = el publico por donde entra la ruta.
+celda_xh2() {
+    local puerto="" estado="OFF" color="$R" texto_puerto="—"
+    puerto=$(xh2_puerto_publico 2>/dev/null)
+    case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
+    if systemctl is-active --quiet vpnpack-h2 2>/dev/null \
+       && systemctl is-active --quiet nginx 2>/dev/null; then
+        estado="ON"; color="$V"; texto_puerto=":$puerto"
+    fi
+    printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "XH2" "$texto_puerto"
+}
+
 # XTCP escucha directo en sus puertos publicos (sin Nginx): ON si
 # su servicio esta activo; puertos = los guardados.
 celda_tcp() {
@@ -220,10 +241,11 @@ estado() {
     celda_ws
     celda_v2ray; echo
     celda_meektls
-    celda_tcp; echo
-    celda_udp
-    celda_dns; echo
-    celda_servicio "SlowDNS" "" "dnstt" "53"
+    celda_xh2; echo
+    celda_tcp
+    celda_udp; echo
+    celda_dns
+    celda_servicio "SlowDNS" "" "dnstt" "53"; echo
     celda_servicio "Fail2ban" "fail2ban" "fail2ban" ""; echo
 }
 
@@ -529,6 +551,8 @@ ssl_respaldo_guardar() { # directorio
     [ -e "$WS_ACTIVO_SITIO" ] && touch "$1/wsactivo"
     [ -f "$MEEKTLS_SITIO" ] && cp -a "$MEEKTLS_SITIO" "$1/meektlssitio"
     [ -e "$MEEKTLS_ACTIVO_SITIO" ] && touch "$1/meektlsactivo"
+    [ -f "$XH2_SITIO" ] && cp -a "$XH2_SITIO" "$1/xh2sitio"
+    [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
     return 0
 }
 
@@ -557,6 +581,13 @@ ssl_respaldo_restaurar() { # directorio
         else rm -f "$MEEKTLS_ACTIVO_SITIO"; fi
     else
         rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/xh2sitio" ]; then
+        cp -a "$1/xh2sitio" "$XH2_SITIO"
+        if [ -e "$1/xh2activo" ]; then ln -sf "$XH2_SITIO" "$XH2_ACTIVO_SITIO";
+        else rm -f "$XH2_ACTIVO_SITIO"; fi
+    else
+        rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
     fi
 }
 
@@ -680,9 +711,9 @@ EOF
     ssl_stream_escribir
     # Si WebSocket tenia sitio propio en este puerto, se retira:
     # con SSL activo el 443 es del stream (SNI libre). El sitio
-    # TLS de MEEKTLS se mueve a 8443 si estaba en este puerto.
+    # TLS de MEEKTLS/XH2 se mueve a 8443 si estaba en este puerto.
     ws_sitio_propio_escribir
-    meektls_sitio_propio_escribir
+    sitios_tls_propios_escribir
     if ! nginx -t >/dev/null 2>&1; then
         echo -e "${R}nginx -t no valida; revirtiendo.${N}"
         ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
@@ -740,7 +771,7 @@ EOF
     echo "$puerto $interno $destino 0" > "$SSL_CONF"
     ssl_stream_escribir
     ws_sitio_propio_escribir
-    meektls_sitio_propio_escribir
+    sitios_tls_propios_escribir
     # V2Ray vuelve a escuchar directo en su puerto publico.
     if [ -f "$NGINXV" ] && [ -e "$NGINX_ACTIVO" ] && nginx_instalado; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
@@ -916,10 +947,11 @@ ws_sitio_propio_escribir() {
     cat > "$WS_SITIO.tmp" <<EOF
 # $MARCA - WebSocket SSH detras de Nginx (sin TLS, app X CLOUD)
 server {
-    listen $propio;
+    listen $propio http2;
     server_name _;
 
 $(ws_location)
+$(xh2_location)
 
     location / {
         return 404;
@@ -940,8 +972,8 @@ ws_nginx_aplicar() {
         nginx_v2ray_escribir "$vp" "$vd" "$vt" || return 1
     fi
     ws_sitio_propio_escribir || return 1
-    # El sitio TLS de MEEKTLS puede tener que moverse de puerto.
-    meektls_sitio_propio_escribir || return 1
+    # El sitio TLS de MEEKTLS/XH2 puede tener que moverse de puerto.
+    sitios_tls_propios_escribir || return 1
     ssl_stream_escribir
     nginx -t >/dev/null 2>&1
 }
@@ -1019,6 +1051,8 @@ ws_respaldo_guardar() { # directorio
         && cp -a /etc/systemd/system/vpnpack-ws.service "$1/wsservice"
     [ -f "$MEEKTLS_SITIO" ] && cp -a "$MEEKTLS_SITIO" "$1/meektlssitio"
     [ -e "$MEEKTLS_ACTIVO_SITIO" ] && touch "$1/meektlsactivo"
+    [ -f "$XH2_SITIO" ] && cp -a "$XH2_SITIO" "$1/xh2sitio"
+    [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
     return 0
 }
 
@@ -1050,6 +1084,13 @@ ws_respaldo_restaurar() { # directorio
         else rm -f "$MEEKTLS_ACTIVO_SITIO"; fi
     else
         rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/xh2sitio" ]; then
+        cp -a "$1/xh2sitio" "$XH2_SITIO"
+        if [ -e "$1/xh2activo" ]; then ln -sf "$XH2_SITIO" "$XH2_ACTIVO_SITIO";
+        else rm -f "$XH2_ACTIVO_SITIO"; fi
+    else
+        rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
     fi
 }
 
@@ -1087,7 +1128,8 @@ EOF
     case "$ruta" in /*) ;; *) ruta="/$ruta" ;; esac
     if ! echo "$ruta" | grep -qE '^/[A-Za-z0-9._~/-]+$' \
        || [ "$ruta" = "/" ] || [ "$ruta" = "/vless" ] \
-       || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(meektls_ruta)" ]; then
+       || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(meektls_ruta)" ] \
+       || [ "$ruta" = "$(xh2_ruta)" ]; then
         echo -e "${R}Ruta invalida o reservada.${N}"; pausa; return
     fi
     # Puerto del sitio propio sin TLS, solo si hace falta sitio.
@@ -1129,6 +1171,11 @@ EOF
                 echo -e "${A}El puerto $propio lo usa MEEKTLS (TLS); elige otro.${N}"
                 defecto="$propio"; continue
             fi
+            if xh2_necesita_sitio_propio \
+               && [ "$propio" = "$(xh2_puerto_propio)" ]; then
+                echo -e "${A}El puerto $propio lo usa XH2 (TLS); elige otro.${N}"
+                defecto="$propio"; continue
+            fi
             ocupantes=$(puerto_ocupantes "$propio")
             if [ -n "$ocupantes" ] \
                && echo "$ocupantes" | grep -qv nginx; then
@@ -1149,15 +1196,17 @@ EOF
     fi
 
     # Puerto interno libre (o el guardado si lo tiene el propio
-    # proxy); sin pisar el interno de MEEKTLS.
+    # proxy); sin pisar los internos de MEEKTLS ni XH2.
     interno="$interno0"
     ocupantes=$(puerto_ocupantes "$interno")
     if [ "$interno" = "$(meektls_conf | cut -d' ' -f2)" ] \
+       || [ "$interno" = "$(xh2_conf | cut -d' ' -f2)" ] \
        || { [ -n "$ocupantes" ] \
             && echo "$ocupantes" | grep -qvE 'wsproxy'; }; then
         interno=10003
         while [ -n "$(puerto_ocupantes "$interno")" ] \
-              || [ "$interno" = "$(meektls_conf | cut -d' ' -f2)" ]; do
+              || [ "$interno" = "$(meektls_conf | cut -d' ' -f2)" ] \
+              || [ "$interno" = "$(xh2_conf | cut -d' ' -f2)" ]; do
             interno=$((interno + 1))
         done
     fi
@@ -1443,8 +1492,11 @@ meektls_cert_asegurar() {
 }
 
 # Escribe o retira el sitio TLS propio segun el estado.
-# server_name _ + default_server: cualquier SNI y cualquier
-# Host entran. No recarga Nginx; devuelve 1 si nginx -t falla.
+# server_name _ + default_server + http2: cualquier SNI y
+# cualquier Host entran (MEEKTLS en HTTP/1.1 y XH2 en HTTP/2,
+# separados por ruta). No recarga Nginx; con el argumento
+# "sin-test" no valida (lo hace sitios_tls_propios_escribir),
+# si no devuelve 1 si nginx -t falla.
 meektls_sitio_propio_escribir() {
     local propio
     if ! meektls_necesita_sitio_propio; then
@@ -1457,13 +1509,14 @@ meektls_sitio_propio_escribir() {
     cat > "$MEEKTLS_SITIO.tmp" <<EOF
 # $MARCA - MEEKTLS detras de Nginx (TLS, SNI y Host libres)
 server {
-    listen $propio ssl default_server;
+    listen $propio ssl http2 default_server;
     server_name _;
     ssl_certificate $MEEKTLS_PEM;
     ssl_certificate_key $MEEKTLS_PEM;
     ssl_protocols TLSv1.2 TLSv1.3;
 
 $(meektls_location)
+$(xh2_location)
 
     location / {
         return 404;
@@ -1472,6 +1525,7 @@ $(meektls_location)
 EOF
     mv "$MEEKTLS_SITIO.tmp" "$MEEKTLS_SITIO"
     ln -sf "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
+    [ "${1:-}" = "sin-test" ] && return 0
     nginx -t >/dev/null 2>&1
 }
 
@@ -1479,7 +1533,7 @@ EOF
 # existe) y stream SSL; valida con nginx -t. No recarga.
 meektls_nginx_aplicar() {
     local vp vd vt
-    meektls_sitio_propio_escribir || return 1
+    sitios_tls_propios_escribir || return 1
     if [ -e "$NGINX_ACTIVO" ] && [ -f "$NGINXV" ]; then
         read -r vp vd vt < "$NGINXV" 2>/dev/null
         nginx_v2ray_escribir "$vp" "$vd" "$vt" || return 1
@@ -1568,6 +1622,8 @@ meektls_respaldo_guardar() { # directorio
     [ -f "$SSL_STREAM" ] && cp -a "$SSL_STREAM" "$1/stream"
     [ -f /etc/systemd/system/vpnpack-meektls.service ] \
         && cp -a /etc/systemd/system/vpnpack-meektls.service "$1/meektlsservice"
+    [ -f "$XH2_SITIO" ] && cp -a "$XH2_SITIO" "$1/xh2sitio"
+    [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
     return 0
 }
 
@@ -1593,6 +1649,13 @@ meektls_respaldo_restaurar() { # directorio
     else
         rm -f /etc/systemd/system/vpnpack-meektls.service
     fi
+    if [ -f "$1/xh2sitio" ]; then
+        cp -a "$1/xh2sitio" "$XH2_SITIO"
+        if [ -e "$1/xh2activo" ]; then ln -sf "$XH2_SITIO" "$XH2_ACTIVO_SITIO";
+        else rm -f "$XH2_ACTIVO_SITIO"; fi
+    else
+        rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+    fi
 }
 
 # Revierte archivos y servicios. Usa MEEKTLS_ESTABA / MEEKTLS_NGINX_ESTABA.
@@ -1614,7 +1677,7 @@ meektls_revertir() { # directorio_respaldo
 
 meektls_instalar() {
     local ruta0 interno0 activo0 propio0 ruta interno propio respaldo
-    local ocupantes defecto vp vd vt ws_interno pv pm
+    local ocupantes defecto vp vd vt ws_interno xh2_interno pv pm
     read -r ruta0 interno0 activo0 propio0 <<EOF
 $(meektls_conf)
 EOF
@@ -1631,7 +1694,8 @@ EOF
     case "$ruta" in /*) ;; *) ruta="/$ruta" ;; esac
     if ! echo "$ruta" | grep -qE '^/[A-Za-z0-9._~/-]+$' \
        || [ "$ruta" = "/" ] || [ "$ruta" = "/vless" ] \
-       || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(ws_ruta)" ]; then
+       || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(ws_ruta)" ] \
+       || [ "$ruta" = "$(xh2_ruta)" ]; then
         echo -e "${R}Ruta invalida o reservada.${N}"; pausa; return
     fi
     # Puerto del sitio TLS propio, solo si hace falta sitio.
@@ -1688,20 +1752,22 @@ EOF
     fi
 
     # Puerto interno libre (o el guardado si lo tiene el propio
-    # servidor); sin pisar el interno de WebSocket ni los de Xray.
+    # servidor); sin pisar los internos de WebSocket, XH2 ni Xray.
     ws_interno=$(ws_conf | cut -d' ' -f2)
+    xh2_interno=$(xh2_conf | cut -d' ' -f2)
     read -r pv pm <<EOF
 $(xray_puertos)
 EOF
     interno="$interno0"
     ocupantes=$(puerto_ocupantes "$interno")
-    if [ "$interno" = "$ws_interno" ] || [ "$interno" = "$pv" ] \
-       || [ "$interno" = "$pm" ] \
+    if [ "$interno" = "$ws_interno" ] || [ "$interno" = "$xh2_interno" ] \
+       || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ] \
        || { [ -n "$ocupantes" ] \
             && echo "$ocupantes" | grep -qvE 'meektls'; }; then
         interno=10004
         while [ -n "$(puerto_ocupantes "$interno")" ] \
               || [ "$interno" = "$ws_interno" ] \
+              || [ "$interno" = "$xh2_interno" ] \
               || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ]; do
             interno=$((interno + 1))
         done
@@ -1845,6 +1911,655 @@ proto_meektls() {
             2) meektls_desactivar ;;
             4) meektls_rotar_token ;;
             5) meektls_mostrar_datos; pausa ;;
+            0) return ;;
+        esac
+    done
+}
+
+# ---------------- XH2 detras de Nginx ----------------
+# Tunel TCP multiplexado en UN solo stream HTTP/2 bidireccional
+# (POST, binario Go propio, escucha SOLO en 127.0.0.1 puerto
+# interno, defecto 10005). Nginx es la puerta publica por una
+# ruta propia (defecto /xh2):
+#  - El binario escucha en TLS con certificado autofirmado
+#    generado al arrancar (net/http activa HTTP/2 solo sobre
+#    TLS, sin x/net); Nginx deriva la ruta con
+#    grpc_pass grpcs://127.0.0.1:<interno> y grpc_ssl_verify
+#    off, pasando token/X-Real-IP/Host con grpc_set_header.
+#  - Con V2Ray+TLS (dominio): la ruta va en el sitio Nginx del
+#    dominio (listen ssl http2); en el 443 conviven SSL,
+#    V2Ray, WebSocket, MEEKTLS y XH2 separados por SNI/ruta
+#    (ver la salvedad de ssl_preread en xh2_explicar_entrada).
+#  - Sin V2Ray+TLS pero con MEEKTLS activo: la ruta va en el
+#    sitio TLS propio de MEEKTLS (server_name _, cualquier SNI
+#    y Host), para no tener dos default_server en el mismo
+#    puerto; al desactivar MEEKTLS, XH2 crea su sitio propio.
+#  - Sin ninguno de los dos: sitio Nginx propio con TLS y
+#    certificado autofirmado, server_name _ y default_server:
+#    acepta CUALQUIER SNI y CUALQUIER Host. Si el 443 lo ocupa
+#    el stream SSL o el sitio en claro de WebSocket, el sitio
+#    TLS pasa a 8443.
+#  - Ademas la ruta va en los sitios en claro que ya existan
+#    (V2Ray sin TLS en el 80 y WebSocket sin TLS): ahi el
+#    cliente puede entrar en claro (HTTP/2 h2c o HTTP/1.1) y
+#    Nginx traduce a HTTP/2 hacia el binario igual.
+# Seguridad: token secreto en $H2_TOKEN (600, fuera del repo)
+# que la app manda en X-VPNPACK-Token; sin token el servidor
+# responde 404 generico. Limites por IP/global en el binario.
+# Registro guardado: $XH2_CONF -> "ruta interno activo propio"
+# (propio = puerto del sitio TLS propio; 0 = va en el sitio de
+# V2Ray o en el de MEEKTLS)
+xh2_conf() {
+    local ruta="" interno="" activo="" propio=""
+    if [ -f "$XH2_CONF" ]; then
+        read -r ruta interno activo propio < "$XH2_CONF" 2>/dev/null
+    fi
+    case "$ruta" in /*) ;; *) ruta="/xh2" ;; esac
+    case "$interno" in ''|*[!0-9]*) interno=10005 ;; esac
+    case "$activo" in 1) ;; *) activo=0 ;; esac
+    case "$propio" in ''|*[!0-9]*) propio=0 ;; esac
+    echo "$ruta $interno $activo $propio"
+}
+
+xh2_activo() {
+    local ruta interno activo propio
+    read -r ruta interno activo propio <<EOF
+$(xh2_conf)
+EOF
+    [ "$activo" = "1" ]
+}
+
+xh2_ruta() {
+    local ruta interno activo propio
+    read -r ruta interno activo propio <<EOF
+$(xh2_conf)
+EOF
+    echo "$ruta"
+}
+
+# Puerto del sitio TLS propio segun el estado actual. Se mueve
+# solo si su puerto lo tomo el stream SSL, el sitio en claro de
+# WebSocket o el sitio en claro de V2Ray (una escucha no puede
+# ser TLS y en claro a la vez).
+xh2_puerto_propio() {
+    local ruta interno activo propio vp vd vt
+    read -r ruta interno activo propio <<EOF
+$(xh2_conf)
+EOF
+    [ "$propio" -gt 0 ] || propio=443
+    if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
+        propio=8443
+    fi
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if [ "$vt" != "1" ] && [ "$propio" = "$vp" ]; then
+            propio=8443
+        fi
+    fi
+    if ws_necesita_sitio_propio && [ "$propio" = "$(ws_puerto_propio)" ]; then
+        if [ "$propio" = "8443" ]; then propio=8444; else propio=8443; fi
+    fi
+    if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
+        propio=8444
+    fi
+    echo "$propio"
+}
+
+# 0 si hace falta sitio TLS propio: sobra cuando la ruta ya
+# entra por el sitio TLS de V2Ray o por el sitio TLS propio de
+# MEEKTLS (que tambien lleva esta ruta).
+xh2_necesita_sitio_propio() {
+    local vp vd vt
+    xh2_activo || return 1
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        [ "$vt" = "1" ] && return 1
+    fi
+    meektls_activo && return 1
+    return 0
+}
+
+# Puerto publico principal por donde entra la ruta (para estado).
+xh2_puerto_publico() {
+    local vp vd vt
+    if xh2_necesita_sitio_propio; then
+        xh2_puerto_propio
+        return
+    fi
+    if meektls_activo; then
+        # Sin V2Ray+TLS la ruta va en el sitio propio de
+        # MEEKTLS; con V2Ray+TLS, en el del dominio (abajo).
+        if [ -e "$NGINX_ACTIVO" ]; then
+            read -r vp vd vt < "$NGINXV" 2>/dev/null
+            if [ "$vt" != "1" ]; then
+                meektls_puerto_publico
+                return
+            fi
+        else
+            meektls_puerto_publico
+            return
+        fi
+    fi
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        case "$vp" in ''|*[!0-9]*) ;; *) echo "$vp"; return ;; esac
+    fi
+    xh2_puerto_propio
+}
+
+# Bloque location de la ruta para meter en un sitio Nginx.
+# Vacio si XH2 esta desactivado. Nginx habla HTTP/2 con el
+# binario por grpcs (TLS interno autofirmado, sin verificar) y
+# pasa token, IP real y Host tal cual (libre); tambien pasa
+# Content-Type/Accept/User-Agent del cliente para que el
+# stream siga pareciendo video/mp2t y el UA sea el suyo.
+xh2_location() {
+    local ruta interno activo propio
+    read -r ruta interno activo propio <<EOF
+$(xh2_conf)
+EOF
+    [ "$activo" = "1" ] || return 0
+    cat <<EOF
+    location = $ruta {
+        grpc_pass grpcs://127.0.0.1:$interno;
+        grpc_ssl_verify off;
+        grpc_set_header Host \$host;
+        grpc_set_header X-Real-IP \$remote_addr;
+        grpc_set_header X-VPNPACK-Token \$http_x_vpnpack_token;
+        grpc_set_header Content-Type \$http_content_type;
+        grpc_set_header Accept \$http_accept;
+        grpc_set_header User-Agent \$http_user_agent;
+        client_max_body_size 0;
+        grpc_buffer_size 64k;
+        grpc_connect_timeout 10s;
+        grpc_read_timeout 3600s;
+        grpc_send_timeout 3600s;
+        grpc_socket_keepalive on;
+    }
+EOF
+}
+
+# Certificado autofirmado del sitio TLS propio (SNI libre: el
+# certificado no es de ningun dominio y la app no exige que el
+# SNI coincida con el).
+xh2_cert_asegurar() {
+    mkdir -p "$CONF"
+    if [ ! -f "$XH2_PEM" ]; then
+        command -v openssl >/dev/null 2>&1 || return 1
+        openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+            -keyout "$XH2_PEM" -out "$XH2_PEM" \
+            -subj "/CN=$MARCA" 2>/dev/null || return 1
+    fi
+    chmod 600 "$XH2_PEM"
+}
+
+# Escribe o retira el sitio TLS propio segun el estado.
+# server_name _ + default_server + http2: cualquier SNI y
+# cualquier Host entran en HTTP/2. No recarga Nginx; con el
+# argumento "sin-test" no valida (lo hace el llamador tras
+# ordenar los sitios), si no devuelve 1 si nginx -t falla.
+xh2_sitio_propio_escribir() {
+    local propio
+    if ! xh2_necesita_sitio_propio; then
+        rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+        return 0
+    fi
+    xh2_cert_asegurar || return 1
+    propio=$(xh2_puerto_propio)
+    mkdir -p "$(dirname "$XH2_SITIO")" "$(dirname "$XH2_ACTIVO_SITIO")"
+    cat > "$XH2_SITIO.tmp" <<EOF
+# $MARCA - XH2 detras de Nginx (TLS HTTP/2, SNI y Host libres)
+server {
+    listen $propio ssl http2 default_server;
+    server_name _;
+    ssl_certificate $XH2_PEM;
+    ssl_certificate_key $XH2_PEM;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+$(xh2_location)
+$(meektls_location)
+    location / {
+        return 404;
+    }
+}
+EOF
+    mv "$XH2_SITIO.tmp" "$XH2_SITIO"
+    ln -sf "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+    [ "${1:-}" = "sin-test" ] && return 0
+    nginx -t >/dev/null 2>&1
+}
+
+# Sitio TLS propio compartido de MEEKTLS y XH2: solo puede
+# haber un default_server por puerto, asi que se escribe uno
+# solo (el de MEEKTLS si esta activo, si no el de XH2) con las
+# rutas de ambos, y se retira el otro. Valida con nginx -t al
+# final, ya con los archivos ordenados. No recarga Nginx.
+sitios_tls_propios_escribir() {
+    if meektls_necesita_sitio_propio; then
+        rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+        meektls_sitio_propio_escribir sin-test || return 1
+    elif xh2_necesita_sitio_propio; then
+        rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
+        xh2_sitio_propio_escribir sin-test || return 1
+    else
+        rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" \
+              "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+    fi
+    command -v nginx >/dev/null 2>&1 || return 0
+    nginx -t >/dev/null 2>&1
+}
+
+# Aplica la ruta en Nginx: sitio de V2Ray (si existe), sitio en
+# claro de WebSocket, sitio TLS propio compartido y stream
+# SSL; valida con nginx -t. No recarga.
+xh2_nginx_aplicar() {
+    local vp vd vt
+    if [ -e "$NGINX_ACTIVO" ] && [ -f "$NGINXV" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        nginx_v2ray_escribir "$vp" "$vd" "$vt" || return 1
+    fi
+    ws_sitio_propio_escribir || return 1
+    sitios_tls_propios_escribir || return 1
+    ssl_stream_escribir
+    nginx -t >/dev/null 2>&1
+}
+
+xh2_token_asegurar() {
+    mkdir -p "$CONF"
+    if [ ! -s "$H2_TOKEN" ]; then
+        if command -v openssl >/dev/null 2>&1; then
+            openssl rand -hex 24 > "$H2_TOKEN"
+        else
+            head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$H2_TOKEN"
+            echo >> "$H2_TOKEN"
+        fi
+    fi
+    chmod 600 "$H2_TOKEN"
+}
+
+# Explica por donde entra la ruta segun el estado actual.
+# SNI y Host son libres; la unica salvedad es la convivencia ya
+# existente del 443: con SSL+Nginx (ssl_preread) el SNI del
+# dominio de V2Ray va a Nginx y cualquier otro SNI va a SSH por
+# SSL, porque ahi un SNI libre no se puede distinguir.
+xh2_explicar_entrada() {
+    local vp vd vt ruta
+    ruta=$(xh2_ruta)
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if [ "$vt" = "1" ] && [ "$vd" != "-" ]; then
+            echo "Entrada: Nginx :$vp con TLS y HTTP/2 (dominio $vd), ruta $ruta."
+            echo "SNI y Host libres: pon el que quieras (IP o dominio,"
+            echo "tambien Cloudflare); el servidor no exige ninguno."
+            if ssl_activo && [ "$(ssl_puerto_publico)" = "$vp" ]; then
+                echo "Ojo, convivencia en el :$vp: el SNI $vd entra a Nginx"
+                echo "(V2Ray, WebSocket, MEEKTLS y XH2) y cualquier otro SNI va"
+                echo "a SSH por SSL. En ese puerto usa SNI $vd; el Host"
+                echo "sigue siendo libre."
+            fi
+            return
+        fi
+    fi
+    if meektls_activo; then
+        echo "Entrada: Nginx :$(meektls_puerto_publico) con TLS y HTTP/2"
+        echo "(sitio propio de MEEKTLS, certificado autofirmado,"
+        echo "server_name _), ruta $ruta."
+    else
+        echo "Entrada: Nginx :$(xh2_puerto_propio) con TLS y HTTP/2"
+        echo "(certificado autofirmado, server_name _), ruta $ruta."
+    fi
+    echo "SNI y Host libres: pon el que quieras (IP o dominio, tambien"
+    echo "Cloudflare); el servidor acepta cualquiera."
+    if ssl_activo; then
+        echo "El :$(ssl_puerto_publico) lo usa SSH por SSL (ahi el SNI libre"
+        echo "va a SSH); por eso XH2 tiene su propio puerto TLS."
+    fi
+    if [ -e "$NGINX_ACTIVO" ]; then
+        echo "Tambien entra en claro por el sitio de V2Ray en :$vp,"
+        echo "misma ruta (sin TLS, HTTP/2 h2c o HTTP/1.1)."
+    fi
+    if ws_necesita_sitio_propio; then
+        echo "Tambien entra en claro por el sitio de WebSocket en"
+        echo ":$(ws_puerto_propio), misma ruta (sin TLS)."
+    fi
+}
+
+# Datos para configurar la app (solo se muestran en pantalla del
+# servidor; el token no sale de aqui ni va al repo).
+xh2_mostrar_datos() {
+    local token
+    xh2_token_asegurar
+    token=$(cat "$H2_TOKEN")
+    echo
+    echo -e "${B}Datos para la app (XH2):${N}"
+    if xh2_activo; then
+        echo "Estado: activado"
+    else
+        echo "Estado: desactivado (usa Instalar/activar)"
+    fi
+    echo "Servidor: $(ip_publica)  Puerto: $(xh2_puerto_publico)  Ruta: $(xh2_ruta)"
+    echo "Token: $token"
+    echo "SNI: libre (el que quieras)  Host: libre  User-Agent: libre"
+    echo "Un solo stream HTTP/2 POST, Content-Type/Accept: video/mp2t"
+    xh2_explicar_entrada
+    echo "El token es secreto, no lo compartas."
+}
+
+xh2_respaldo_guardar() { # directorio
+    mkdir -p "$1"
+    [ -f "$XH2_CONF" ] && cp -a "$XH2_CONF" "$1/xh2conf"
+    [ -f "$XH2_SITIO" ] && cp -a "$XH2_SITIO" "$1/xh2sitio"
+    [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
+    [ -f "$MEEKTLS_SITIO" ] && cp -a "$MEEKTLS_SITIO" "$1/meektlssitio"
+    [ -e "$MEEKTLS_ACTIVO_SITIO" ] && touch "$1/meektlsactivo"
+    [ -f "$WS_SITIO" ] && cp -a "$WS_SITIO" "$1/wssitio"
+    [ -e "$WS_ACTIVO_SITIO" ] && touch "$1/wsactivo"
+    [ -f "$NGINX_SITIO" ] && cp -a "$NGINX_SITIO" "$1/v2sitio"
+    [ -e "$NGINX_ACTIVO" ] && touch "$1/v2activo"
+    [ -f "$SSL_STREAM" ] && cp -a "$SSL_STREAM" "$1/stream"
+    [ -f /etc/systemd/system/vpnpack-h2.service ] \
+        && cp -a /etc/systemd/system/vpnpack-h2.service "$1/xh2service"
+    return 0
+}
+
+xh2_respaldo_restaurar() { # directorio
+    if [ -f "$1/xh2conf" ]; then cp -a "$1/xh2conf" "$XH2_CONF"; else rm -f "$XH2_CONF"; fi
+    if [ -f "$1/xh2sitio" ]; then
+        cp -a "$1/xh2sitio" "$XH2_SITIO"
+        if [ -e "$1/xh2activo" ]; then ln -sf "$XH2_SITIO" "$XH2_ACTIVO_SITIO";
+        else rm -f "$XH2_ACTIVO_SITIO"; fi
+    else
+        rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/meektlssitio" ]; then
+        cp -a "$1/meektlssitio" "$MEEKTLS_SITIO"
+        if [ -e "$1/meektlsactivo" ]; then ln -sf "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO";
+        else rm -f "$MEEKTLS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/wssitio" ]; then
+        cp -a "$1/wssitio" "$WS_SITIO"
+        if [ -e "$1/wsactivo" ]; then ln -sf "$WS_SITIO" "$WS_ACTIVO_SITIO";
+        else rm -f "$WS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/v2sitio" ]; then
+        cp -a "$1/v2sitio" "$NGINX_SITIO"
+        if [ -e "$1/v2activo" ]; then ln -sf "$NGINX_SITIO" "$NGINX_ACTIVO";
+        else rm -f "$NGINX_ACTIVO"; fi
+    else
+        rm -f "$NGINX_SITIO" "$NGINX_ACTIVO"
+    fi
+    if [ -f "$1/stream" ]; then cp -a "$1/stream" "$SSL_STREAM"; else rm -f "$SSL_STREAM"; fi
+    if [ -f "$1/xh2service" ]; then
+        cp -a "$1/xh2service" /etc/systemd/system/vpnpack-h2.service
+    else
+        rm -f /etc/systemd/system/vpnpack-h2.service
+    fi
+}
+
+# Revierte archivos y servicios. Usa XH2_ESTABA / XH2_NGINX_ESTABA.
+xh2_revertir() { # directorio_respaldo
+    xh2_respaldo_restaurar "$1"
+    systemctl daemon-reload 2>/dev/null
+    if [ "${XH2_ESTABA:-0}" = "1" ]; then
+        systemctl restart vpnpack-h2 2>/dev/null
+    else
+        systemctl stop vpnpack-h2 2>/dev/null
+    fi
+    if [ "${XH2_NGINX_ESTABA:-0}" = "1" ]; then
+        nginx -t >/dev/null 2>&1 && { systemctl reload nginx 2>/dev/null \
+            || systemctl restart nginx 2>/dev/null; }
+    else
+        systemctl stop nginx 2>/dev/null
+    fi
+}
+
+xh2_instalar() {
+    local ruta0 interno0 activo0 propio0 ruta interno propio respaldo
+    local ocupantes defecto vp vd vt ws_interno meek_interno pv pm
+    read -r ruta0 interno0 activo0 propio0 <<EOF
+$(xh2_conf)
+EOF
+    echo -e "${B}XH2 detras de Nginx${N} (un stream HTTP/2, parece video/mp2t)"
+    echo "El servidor escucha solo en 127.0.0.1 y Nginx abre la ruta."
+    echo "SNI, Host y User-Agent libres: en la app pon el SNI que"
+    echo "quieras (IP o dominio, tambien Cloudflare)."
+    echo "Con V2Ray+TLS entra por su sitio; con MEEKTLS, por su sitio"
+    echo "TLS propio; si no, sitio TLS propio con certificado"
+    echo "autofirmado y server_name _."
+    echo "Sin el token secreto, la ruta responde 404 como si no existiera."
+    echo
+    read -rp "Ruta propia [$ruta0]: " ruta
+    ruta="${ruta:-$ruta0}"
+    case "$ruta" in /*) ;; *) ruta="/$ruta" ;; esac
+    if ! echo "$ruta" | grep -qE '^/[A-Za-z0-9._~/-]+$' \
+       || [ "$ruta" = "/" ] || [ "$ruta" = "/vless" ] \
+       || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(ws_ruta)" ] \
+       || [ "$ruta" = "$(meektls_ruta)" ]; then
+        echo -e "${R}Ruta invalida o reservada.${N}"; pausa; return
+    fi
+    # Puerto del sitio TLS propio, solo si hace falta sitio.
+    propio="$propio0"
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+    else
+        vp=""; vd="-"; vt=0
+    fi
+    if [ "$vt" = "1" ]; then
+        propio=0
+        echo "Con V2Ray+TLS la ruta va en el sitio del dominio (:$vp)."
+    elif meektls_activo; then
+        propio=0
+        echo "Con MEEKTLS la ruta va en su sitio TLS propio"
+        echo "(:$(meektls_puerto_publico), mismo 443 si lo tiene)."
+    else
+        defecto=$(xh2_puerto_propio)
+        while true; do
+            propio=$(preguntar_puerto "$defecto")
+            case "$propio" in ''|*[!0-9]*)
+                echo -e "${R}Puerto invalido.${N}"; continue ;;
+            esac
+            if [ "$propio" -lt 1 ] || [ "$propio" -gt 65535 ] \
+               || [ "$propio" = "22" ]; then
+                echo -e "${R}Ese puerto no sirve.${N}"; continue
+            fi
+            if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
+                echo -e "${A}El puerto $propio lo usa SSH por SSL; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            if ws_necesita_sitio_propio \
+               && [ "$propio" = "$(ws_puerto_propio)" ]; then
+                echo -e "${A}El puerto $propio lo usa WebSocket en claro; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            if [ -e "$NGINX_ACTIVO" ] && [ "$propio" = "$vp" ]; then
+                echo -e "${A}El puerto $propio lo usa V2Ray en claro; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            ocupantes=$(puerto_ocupantes "$propio")
+            if [ -n "$ocupantes" ] \
+               && echo "$ocupantes" | grep -qv nginx; then
+                echo -e "${A}El puerto $propio lo usa otro servicio; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            break
+        done
+    fi
+
+    instalar_paquetes nginx openssl
+    if ! nginx_instalado; then
+        echo -e "${R}No se pudo instalar Nginx.${N}"; pausa; return
+    fi
+    if [ ! -x "$BASE/h2" ]; then
+        echo -e "${R}Falta $BASE/h2 (binario Go); actualiza el script.${N}"
+        pausa; return
+    fi
+
+    # Puerto interno libre (o el guardado si lo tiene el propio
+    # servidor); sin pisar los internos de WebSocket, MEEKTLS
+    # ni los de Xray.
+    ws_interno=$(ws_conf | cut -d' ' -f2)
+    meek_interno=$(meektls_conf | cut -d' ' -f2)
+    read -r pv pm <<EOF
+$(xray_puertos)
+EOF
+    interno="$interno0"
+    ocupantes=$(puerto_ocupantes "$interno")
+    if [ "$interno" = "$ws_interno" ] || [ "$interno" = "$meek_interno" ] \
+       || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ] \
+       || { [ -n "$ocupantes" ] \
+            && echo "$ocupantes" | grep -qvE 'vpnpack-h2'; }; then
+        interno=10005
+        while [ -n "$(puerto_ocupantes "$interno")" ] \
+              || [ "$interno" = "$ws_interno" ] \
+              || [ "$interno" = "$meek_interno" ] \
+              || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ]; do
+            interno=$((interno + 1))
+        done
+    fi
+
+    mkdir -p "$CONF"
+    xh2_token_asegurar
+    if ! xh2_cert_asegurar; then
+        echo -e "${R}No se pudo crear el certificado autofirmado.${N}"
+        pausa; return
+    fi
+
+    respaldo=$(mktemp -d)
+    xh2_respaldo_guardar "$respaldo"
+    XH2_ESTABA=0; XH2_NGINX_ESTABA=0
+    systemctl is-active --quiet vpnpack-h2 2>/dev/null && XH2_ESTABA=1
+    systemctl is-active --quiet nginx 2>/dev/null && XH2_NGINX_ESTABA=1
+
+    echo "$ruta $interno 1 $propio" > "$XH2_CONF"
+    cp "$BASE/h2" /usr/local/bin/vpnpack-h2
+    chmod +x /usr/local/bin/vpnpack-h2
+    cat > /etc/systemd/system/vpnpack-h2.service <<EOF
+[Unit]
+Description=XH2 detras de Nginx
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/vpnpack-h2 --port $interno --route $ruta --token-file $H2_TOKEN --max-global 128 --max-ip 16 --max-streams 64
+Restart=always
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    if ! xh2_nginx_aplicar; then
+        echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+        xh2_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    systemctl daemon-reload
+    systemctl enable vpnpack-h2 >/dev/null 2>&1
+    systemctl restart vpnpack-h2
+    if ! systemctl is-active --quiet vpnpack-h2 \
+       || [ -z "$(puerto_ocupantes "$interno")" ]; then
+        echo -e "${R}El servidor XH2 no arranco; revirtiendo.${N}"
+        xh2_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+    systemctl enable nginx >/dev/null 2>&1
+    if [ "$XH2_NGINX_ESTABA" = "1" ]; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx
+    else
+        systemctl start nginx
+    fi
+    if ! systemctl is-active --quiet nginx; then
+        echo -e "${R}Nginx no arranco; revirtiendo.${N}"
+        xh2_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    abrir_puerto "$(xh2_puerto_publico)/tcp"
+    rm -rf "$respaldo"
+    echo -e "${V}Listo: Nginx -> ruta $ruta -> XH2 127.0.0.1:$interno (HTTP/2)${N}"
+    xh2_mostrar_datos
+    pausa
+}
+
+xh2_desactivar() {
+    local ruta interno activo propio respaldo
+    read -r ruta interno activo propio <<EOF
+$(xh2_conf)
+EOF
+    if [ "$activo" != "1" ] \
+       && ! systemctl is-active --quiet vpnpack-h2 2>/dev/null; then
+        echo -e "${A}XH2 ya esta desactivado.${N}"; pausa; return
+    fi
+    respaldo=$(mktemp -d)
+    xh2_respaldo_guardar "$respaldo"
+    XH2_ESTABA=0; XH2_NGINX_ESTABA=0
+    systemctl is-active --quiet vpnpack-h2 2>/dev/null && XH2_ESTABA=1
+    systemctl is-active --quiet nginx 2>/dev/null && XH2_NGINX_ESTABA=1
+
+    echo "$ruta $interno 0 $propio" > "$XH2_CONF"
+    if nginx_instalado && ! xh2_nginx_aplicar; then
+        echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+        xh2_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+    systemctl disable --now vpnpack-h2 2>/dev/null
+    if [ "$XH2_NGINX_ESTABA" = "1" ]; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx
+    fi
+    rm -rf "$respaldo"
+    echo -e "${A}XH2 desactivado (ruta, token y config guardados).${N}"
+    pausa
+}
+
+xh2_rotar_token() {
+    local r
+    read -rp "Rotar el token? El anterior deja de servir. (s/n): " r
+    [ "$r" = "s" ] || [ "$r" = "S" ] || return
+    mkdir -p "$CONF"
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 24 > "$H2_TOKEN"
+    else
+        head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$H2_TOKEN"
+        echo >> "$H2_TOKEN"
+    fi
+    chmod 600 "$H2_TOKEN"
+    # El servidor lee el token en cada peticion; reiniciar es solo
+    # para cortar los streams ya abiertos con el token viejo.
+    if systemctl is-active --quiet vpnpack-h2 2>/dev/null; then
+        systemctl restart vpnpack-h2
+    fi
+    echo -e "${V}Token rotado.${N}"
+    xh2_mostrar_datos
+    pausa
+}
+
+proto_xh2() {
+    local op
+    while true; do
+        encabezado
+        printf " ${V}XH2${N}  ${G}ruta %s · interno 127.0.0.1:%s${N}\n" \
+            "$(xh2_ruta)" "$(xh2_conf | cut -d' ' -f2)"
+        echo "SNI, Host y User-Agent libres: pon el que quieras (IP o"
+        echo "dominio, tambien Cloudflare); el servidor no exige ninguno."
+        if xh2_activo; then
+            xh2_explicar_entrada
+        else
+            echo "Un stream HTTP/2 POST detras de Nginx con token secreto"
+            echo "(parece video/mp2t): con V2Ray+TLS entra por su sitio,"
+            echo "con MEEKTLS por su sitio TLS propio y si no por sitio"
+            echo "TLS propio con certificado autofirmado y server_name _."
+        fi
+        echo
+        opciones 1 "Instalar/activar"    2 "Desactivar"
+        opciones 3 "Cambiar ruta"        4 "Rotar token"
+        opciones 5 "Ver datos"           0 "Volver"
+        echo
+        read -rp "► Elige una opción: " op
+        case "$op" in
+            1|3) xh2_instalar ;;
+            2) xh2_desactivar ;;
+            4) xh2_rotar_token ;;
+            5) xh2_mostrar_datos; pausa ;;
             0) return ;;
         esac
     done
@@ -2853,12 +3568,12 @@ EOF
         escucha="127.0.0.1:$V2RAY_HTTPS_INTERNO"
     fi
     if [ "$tls" = "1" ]; then
-        ssl="    listen $escucha ssl;
+        ssl="    listen $escucha ssl http2;
     ssl_certificate /etc/letsencrypt/live/$dominio/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/$dominio/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;"
     else
-        ssl="    listen $puerto;"
+        ssl="    listen $puerto http2;"
     fi
     mkdir -p "$(dirname "$NGINX_SITIO")" "$(dirname "$NGINX_ACTIVO")"
     cat > "$NGINX_SITIO.tmp" <<EOF
@@ -2893,6 +3608,7 @@ $ssl
 
 $(ws_location)
 $(meektls_location)
+$(xh2_location)
     location / {
         return 404;
     }
@@ -3086,6 +3802,9 @@ EOF
     local respaldo_meektls_sitio="" habia_meektls_activo=0
     [ -f "$MEEKTLS_SITIO" ] && respaldo_meektls_sitio=$(cat "$MEEKTLS_SITIO")
     [ -e "$MEEKTLS_ACTIVO_SITIO" ] && habia_meektls_activo=1
+    local respaldo_xh2_sitio="" habia_xh2_activo=0
+    [ -f "$XH2_SITIO" ] && respaldo_xh2_sitio=$(cat "$XH2_SITIO")
+    [ -e "$XH2_ACTIVO_SITIO" ] && habia_xh2_activo=1
 
     echo "$pv $pm" > "$PUERTOSV"
     echo "$puerto $dominio $tls" > "$NGINXV"
@@ -3101,9 +3820,9 @@ WantedBy=multi-user.target
 EOF
     touch "$DBV"
 
-    # El sitio TLS de MEEKTLS primero: puede tener que moverse o
-    # retirarse (con TLS la ruta entra por el sitio del dominio).
-    if ! xray_regenerar || ! meektls_sitio_propio_escribir \
+    # El sitio TLS de MEEKTLS/XH2 primero: puede tener que moverse
+    # o retirarse (con TLS las rutas entran por el del dominio).
+    if ! xray_regenerar || ! sitios_tls_propios_escribir \
        || ! nginx_v2ray_escribir "$puerto" "$dominio" "$tls" \
        || ! ws_sitio_propio_escribir \
        || ! ssl_stream_escribir || ! nginx -t >/dev/null 2>&1; then
@@ -3130,6 +3849,12 @@ EOF
             [ "$habia_meektls_activo" = "1" ] && ln -sf "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
         else
             rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
+        fi
+        if [ -n "$respaldo_xh2_sitio" ]; then
+            printf '%s\n' "$respaldo_xh2_sitio" > "$XH2_SITIO"
+            [ "$habia_xh2_activo" = "1" ] && ln -sf "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+        else
+            rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
         fi
         ssl_stream_escribir
         nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
@@ -3172,10 +3897,10 @@ EOF
 v2ray_desactivar() {
     systemctl disable --now xray 2>/dev/null
     rm -f "$NGINX_ACTIVO"
-    # Sin sitio de V2Ray, WebSocket pasa a sitio propio y MEEKTLS
-    # a su sitio TLS propio.
+    # Sin sitio de V2Ray, WebSocket pasa a sitio propio y
+    # MEEKTLS/XH2 a su sitio TLS propio compartido.
     ws_sitio_propio_escribir
-    meektls_sitio_propio_escribir
+    sitios_tls_propios_escribir
     ssl_stream_escribir
     if nginx_instalado && systemctl is-active --quiet nginx 2>/dev/null; then
         if nginx -t >/dev/null 2>&1; then
@@ -3347,14 +4072,15 @@ menu_protocolos() {
     while true; do
         encabezado; estado
         echo " 1) OpenSSH        2) SSL+Nginx     3) WebSocket"
-        echo " 4) V2Ray/Xray     5) MEEKTLS       6) $TCP_NOMBRE"
-        echo " 7) $UDP_NOMBRE           8) $DNS_NOMBRE            9) SlowDNS"
-        echo " 0) Volver"
+        echo " 4) V2Ray/Xray     5) MEEKTLS       6) XH2"
+        echo " 7) $TCP_NOMBRE           8) $UDP_NOMBRE           9) $DNS_NOMBRE"
+        echo " 10) SlowDNS       0) Volver"
         read -rp "Opcion: " op
         case "$op" in
             1) proto_openssh;; 2) proto_stunnel;; 3) proto_ws;;
-            4) proto_xray;; 5) proto_meektls;; 6) proto_tcp;;
-            7) proto_udp;; 8) proto_dns;; 9) proto_slowdns;;
+            4) proto_xray;; 5) proto_meektls;; 6) proto_xh2;;
+            7) proto_tcp;; 8) proto_udp;; 9) proto_dns;;
+            10) proto_slowdns;;
             0) return;;
         esac
     done
@@ -3507,6 +4233,7 @@ herramienta_actualizar() {
     if curl -fsSL "$REPO_URL/vpnpack/vpnpack" -o /tmp/vpnpack.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/wsproxy" -o /tmp/wsproxy.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/meek" -o /tmp/meek.nuevo \
+       && curl -fsSL "$REPO_URL/vpnpack/h2" -o /tmp/h2.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/tcp" -o /tmp/tcp.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/udp" -o /tmp/udp.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/dns" -o /tmp/dns.nuevo; then
@@ -3514,6 +4241,7 @@ herramienta_actualizar() {
         mkdir -p "$BASE"
         install -m 755 /tmp/wsproxy.nuevo "$BASE/wsproxy"
         install -m 755 /tmp/meek.nuevo "$BASE/meek"
+        install -m 755 /tmp/h2.nuevo "$BASE/h2"
         install -m 755 /tmp/tcp.nuevo "$BASE/tcp"
         install -m 755 /tmp/udp.nuevo "$BASE/udp"
         install -m 755 /tmp/dns.nuevo "$BASE/dns"
@@ -3526,6 +4254,11 @@ herramienta_actualizar() {
             install -m 755 /tmp/meek.nuevo /usr/local/bin/vpnpack-meektls
             systemctl is-active --quiet vpnpack-meektls 2>/dev/null \
                 && systemctl restart vpnpack-meektls
+        fi
+        if [ -e /usr/local/bin/vpnpack-h2 ]; then
+            install -m 755 /tmp/h2.nuevo /usr/local/bin/vpnpack-h2
+            systemctl is-active --quiet vpnpack-h2 2>/dev/null \
+                && systemctl restart vpnpack-h2
         fi
         if [ -e /usr/local/bin/vpnpack-tcp ]; then
             install -m 755 /tmp/tcp.nuevo /usr/local/bin/vpnpack-tcp
@@ -3552,10 +4285,10 @@ herramienta_actualizar() {
 herramienta_desinstalar() {
     local r; read -rp "Quitar $MARCA? No borra protocolos ni usuarios. (s/n): " r
     [ "$r" = "s" ] || return
-    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-tcp vpnpack-udp vpnpack-dns 2>/dev/null
-    rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO" "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
+    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-h2 vpnpack-tcp vpnpack-udp vpnpack-dns 2>/dev/null
+    rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO" "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
     nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
-    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns
+    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-h2 /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns
     rm -f /etc/systemd/system/vpnpack-*.service /etc/systemd/system/vpnpack-*.timer
     systemctl daemon-reload
     echo -e "${V}Panel desinstalado. Datos en $CONF y $BASE quedan como respaldo.${N}"
@@ -3611,17 +4344,17 @@ menu_principal() {
     seccion "PROTOCOLOS"
     opciones 8  "OpenSSH"               9  "SSL/TLS+Nginx"
     opciones 10 "WebSocket"             11 "V2Ray/Xray"
-    opciones 12 "MEEKTLS"               13 "$TCP_NOMBRE"
-    opciones 14 "$UDP_NOMBRE"                15 "$DNS_NOMBRE"
-    opciones 16 "SlowDNS"
+    opciones 12 "MEEKTLS"               13 "XH2"
+    opciones 14 "$TCP_NOMBRE"                15 "$UDP_NOMBRE"
+    opciones 16 "$DNS_NOMBRE"                17 "SlowDNS"
 
     seccion "HERRAMIENTAS"
-    opciones 17 "Puertos / firewall"    18 "Prueba de velocidad"
-    opciones 19 "Fail2ban"              20 "Bot de Telegram"
-    opciones 21 "Banner SSH"
+    opciones 18 "Puertos / firewall"    19 "Prueba de velocidad"
+    opciones 20 "Fail2ban"              21 "Bot de Telegram"
+    opciones 22 "Banner SSH"
 
     seccion "SISTEMA"
-    opciones 22 "Actualizar script"     23 "Desinstalar panel"
+    opciones 23 "Actualizar script"     24 "Desinstalar panel"
     opciones 0  "Salir"
     echo
 }
@@ -3636,13 +4369,13 @@ while true; do
         7) activar_limitador;;
         8) proto_openssh;;        9) proto_stunnel;;
         10) proto_ws;;            11) proto_xray;;
-        12) proto_meektls;;       13) proto_tcp;;
-        14) proto_udp;;           15) proto_dns;;
-        16) proto_slowdns;;
-        17) herramienta_puertos;; 18) herramienta_speed;;
-        19) herramienta_fail2ban;; 20) herramienta_bot;;
-        21) herramienta_banner;;
-        22) herramienta_actualizar;; 23) herramienta_desinstalar;;
+        12) proto_meektls;;       13) proto_xh2;;
+        14) proto_tcp;;           15) proto_udp;;
+        16) proto_dns;;           17) proto_slowdns;;
+        18) herramienta_puertos;; 19) herramienta_speed;;
+        20) herramienta_fail2ban;; 21) herramienta_bot;;
+        22) herramienta_banner;;
+        23) herramienta_actualizar;; 24) herramienta_desinstalar;;
         0) exit 0;;
     esac
 done

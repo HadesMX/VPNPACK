@@ -26,7 +26,9 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   OpenSSH, SSL/TLS+Nginx (SNI libre), WebSocket (detras de Nginx por ruta
   propia con token secreto, compatible X CLOUD), V2Ray/Xray (VMess y VLESS,
   entrega el enlace), MEEKTLS (POST dentro de TLS detras de Nginx, ruta
-  `/meektls` con token secreto, SNI y Host libres), XTCP (TCP crudo propio,
+  `/meektls` con token secreto, SNI y Host libres), XH2 (un solo stream
+  HTTP/2 POST detras de Nginx, ruta `/xh2` con token secreto, parece
+  streaming `video/mp2t`, SNI, Host y User-Agent libres), XTCP (TCP crudo propio,
   sin SNI/Host/payload, solo contrasena, directo en los puertos 8080 y 90 sin
   Nginx), XUDP (UDP directo propio, sin SNI/Host/payload, solo contrasena,
   directo en el puerto UDP 443 sin Nginx, parece QUIC), XDNS (tunel
@@ -57,6 +59,34 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   libres (cualquier IP o dominio, tambien Cloudflare). Unica salvedad:
   si SSL+Nginx comparte el 443, el `ssl_preread` manda el SNI del dominio
   de V2Ray a Nginx y cualquier otro SNI a SSH por SSL.
+- `vpnpack/h2` — binario Go estatico del servidor XH2
+  (fuente `vpnpack/h2.go`, solo stdlib; escucha solo 127.0.0.1:10005,
+  token en `/etc/vpnpack/h2.token` leido en cada peticion con
+  comparacion constante, limites de conexiones global/por IP
+  (`X-Real-IP`) y de flujos por conexion/globales, destinos privados
+  rechazados salvo `--allow-private 1` de pruebas, registro solo con
+  conteos). Contrato: un solo stream HTTP/2 bidireccional, POST a la
+  ruta (defecto `/xh2`) con `X-VPNPACK-Token` y
+  `Content-Type`/`Accept: video/mp2t` (parece streaming), User-Agent,
+  SNI y Host libres; el cuerpo en ambos sentidos son tramas binarias
+  (tipo 1B, streamID 4B BE, longitud 2B BE: 0 PAD, 1 OPEN, 2 DATA,
+  3 CLOSE, 4 OPEN_OK, 5 OPEN_FAIL, 6 PING, 7 PONG); respuesta 200
+  `video/mp2t` continua con flush por trama y 404 generico sin/mal
+  token o ruta/metodo malos. Como no se usa x/net, el binario escucha
+  en TLS con certificado autofirmado generado al arrancar (net/http
+  activa HTTP/2 solo sobre TLS) y Nginx deriva la ruta con
+  `grpc_pass grpcs://127.0.0.1:10005`, `grpc_ssl_verify off` y
+  `grpc_set_header` para token/`X-Real-IP`/Host (y
+  Content-Type/Accept/User-Agent del cliente). Tras Nginx por el 443:
+  con V2Ray+TLS va en el sitio del dominio, con MEEKTLS en su sitio
+  TLS propio compartido (un solo `default_server`, rutas separadas) y
+  si no en sitio TLS propio con certificado autofirmado y
+  `server_name _`, asi que el SNI y el Host de la app son libres
+  (cualquier IP o dominio, tambien Cloudflare); ademas la ruta va en
+  los sitios en claro de V2Ray (80 sin TLS) y WebSocket cuando ya
+  existen. Unica salvedad: si SSL+Nginx comparte el 443, el
+  `ssl_preread` manda el SNI del dominio de V2Ray a Nginx y cualquier
+  otro SNI a SSH por SSL.
 - `vpnpack/tcp` — binario Go estatico del servidor XTCP (TCP crudo propio)
   (fuente `vpnpack/tcp.go`, solo stdlib; escucha directo en el puerto
   publicos, defecto 8080 y 90, sin Nginx; contrasena en `/etc/vpnpack/tcp.pass`
@@ -100,10 +130,13 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
 
 - Todo con `apt-get` y systemd; el WebSocket es binario Go, sin Python.
 - Idempotente: reinstalar un protocolo no rompe lo demas; la config
-- **No probado todavia en un VPS real**: sintaxis revisada y, para XUDP y
-  XDNS, pruebas locales del contrato con cliente propio
-  (`go test udp.go udp_test.go` y `go test dns.go dns_test.go` en
+- **No probado todavia en un VPS real ni en el telefono**: sintaxis
+  revisada y, para XUDP, XDNS y XH2, pruebas locales del contrato con
+  cliente propio (`go test udp.go udp_test.go`,
+  `go test dns.go dns_test.go` y `go test h2.go h2_test.go` en
   `vpnpack/`; el entorno de desarrollo bloquea las respuestas UDP por
-  socket, asi que esas pruebas llaman directo al manejador).
+  socket, asi que esas pruebas llaman directo al manejador, y la de
+  XH2 usa un cliente HTTP/2 real contra el servidor TLS local, sin
+  Nginx de por medio: el paso por `grpcs` de Nginx queda sin probar).
   Antes de usarlo en produccion, probarlo en una maquina de prueba
   y abrir los puertos en el firewall del proveedor (AWS, etc.).
