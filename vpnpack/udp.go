@@ -1,6 +1,7 @@
 // XUDP (Go, solo stdlib): tunel UDP directo multiplexado,
 // sin SNI, sin Host y sin payload. Solo contrasena. Escucha
-// directo en los puertos UDP publicos (defecto 8080 y 90),
+// directo en el puerto UDP publico (defecto 443, parece
+// QUIC; XDNS queda aparte en 53/udp),
 // sin Nginx.
 //
 // Contrato con el cliente (no cambiar sin cambiar la app):
@@ -52,7 +53,7 @@
 //
 // Uso:
 //
-//	udp --ports 8080,90 --pass-file /etc/vpnpack/udp.pass \
+//	udp --ports 443 --pass-file /etc/vpnpack/udp.pass \
 //	    [--max-global 128] [--max-ip 16] [--max-streams 64]
 package main
 
@@ -121,7 +122,7 @@ type config struct {
 
 func configDefecto() *config {
 	return &config{
-		ports:          "8080,90",
+		ports:          "443",
 		passFile:       "/etc/vpnpack/udp.pass",
 		maxGlobal:      128,
 		maxIP:          16,

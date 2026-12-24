@@ -29,10 +29,11 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   `/meektls` con token secreto, SNI y Host libres), XTCP (TCP crudo propio,
   sin SNI/Host/payload, solo contrasena, directo en los puertos 8080 y 90 sin
   Nginx), XUDP (UDP directo propio, sin SNI/Host/payload, solo contrasena,
-  directo en los puertos UDP 8080 y 90 sin Nginx), XDNS (tunel propio en
-  consultas DNS TXT, UDP 53, exige dominio con registro NS hacia el VPS;
-  sin dominio no se instala) y SlowDNS (pendiente de dominio con registro
-  NS; comparte el puerto 53 con XDNS, no pueden estar activos a la vez).
+  directo en el puerto UDP 443 sin Nginx, parece QUIC), XDNS (tunel
+  propio en consultas DNS TXT, UDP 53, exige dominio con registro NS
+  hacia el VPS; sin dominio no se instala) y SlowDNS (pendiente de
+  dominio con registro NS; comparte el puerto 53 con XDNS, no pueden
+  estar activos a la vez).
 - **Herramientas**: puertos/firewall, prueba de velocidad, fail2ban,
   script desde el repo y desinstalar el panel (no borra protocolos
   ni usuarios).
@@ -68,8 +69,9 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   no cambian con el nombre. En la app es un modo con campos
   servidor/puerto/contrasena.
 - `vpnpack/udp` — binario Go estatico del servidor XUDP (UDP directo propio)
-  (fuente `vpnpack/udp.go`, solo stdlib; escucha directo en los puertos UDP
-  publicos, defecto 8080 y 90, sin Nginx; contrasena en
+  (fuente `vpnpack/udp.go`, solo stdlib; escucha directo en el puerto UDP
+  publico, defecto 443, sin Nginx; parece QUIC y no choca con XDNS
+  en 53/udp; contrasena en
   `/etc/vpnpack/udp.pass` con permisos 600, generada si no existe y nunca en
   el repo; limites por IP/global y de flujos). Sin SNI, sin Host y sin
   payload: saludo con prueba HMAC de la contrasena (si no coincide,

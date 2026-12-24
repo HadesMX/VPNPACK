@@ -34,13 +34,13 @@ TCP_CONF="$CONF/tcp.conf"
 TCP_PASS="$CONF/tcp.pass"
 TCP_PUERTOS_DEFECTO="8080,90"
 # XUDP (UDP directo propio): sin SNI/Host/payload, solo
-# contrasena. Escucha directo en sus puertos UDP publicos
-# (defecto 8080 y 90, los mismos numeros que XTCP pero UDP),
-# sin Nginx.
+# contrasena. Escucha directo en su puerto UDP publico
+# (defecto 443, parece QUIC), sin Nginx. XDNS queda
+# aparte en 53/udp, asi que no chocan.
 UDP_NOMBRE="XUDP"
 UDP_CONF="$CONF/udp.conf"
 UDP_PASS="$CONF/udp.pass"
-UDP_PUERTOS_DEFECTO="8080,90"
+UDP_PUERTOS_DEFECTO="443"
 # XDNS (tunel propio en consultas DNS TXT): escucha UDP 53 y
 # exige un dominio con registro NS hacia este servidor. Sin
 # SNI/Host/payload: solo dominio y contrasena. SlowDNS tambien
@@ -2142,16 +2142,21 @@ proto_tcp() {
 # prueba HMAC de la contrasena (si no coincide, silencio total)
 # y tramas AES-256-GCM multiplexadas con fiabilidad propia
 # (seq, ACK acumulado y retransmision). El binario Go escucha
-# DIRECTO en los puertos UDP publicos (defecto 8080 y 90), sin
-# Nginx. La contrasena vive en $UDP_PASS (600, fuera del repo;
-# se genera si no existe) y el servidor la lee en cada saludo.
-# Registro: $UDP_CONF -> "puertos activo" (ej. 8080,90 1)
+# DIRECTO en el puerto UDP publico (defecto 443, parece
+# QUIC), sin Nginx. XDNS queda aparte en 53/udp. La
+# contrasena vive en
+# $UDP_PASS (600, fuera del repo; se genera si no existe) y
+# el servidor la lee en cada saludo.
+# Registro: $UDP_CONF -> "puertos activo" (ej. 443 1)
 udp_conf() {
     local puerto="" activo=""
     if [ -f "$UDP_CONF" ]; then
         read -r puerto activo < "$UDP_CONF" 2>/dev/null
     fi
     case "$puerto" in ''|*[!0-9,]*|,*|*,|*,,*) puerto="$UDP_PUERTOS_DEFECTO" ;; esac
+    # Migracion: el defecto anterior 8080,90 pasa a 443. Una
+    # lista distinta se respeta como eleccion del usuario.
+    [ "$puerto" = "8080,90" ] && puerto="$UDP_PUERTOS_DEFECTO"
     case "$activo" in 1) ;; *) activo=0 ;; esac
     echo "$puerto $activo"
 }
@@ -2181,7 +2186,7 @@ udp_pass_asegurar() {
 }
 
 # Pregunta los puertos UDP (lista separada por coma, defecto
-# 8080,90) hasta que sean validos y esten libres en UDP (o los
+# 443) hasta que sean validos y esten libres en UDP (o los
 # escuche el propio servicio XUDP). Ojo: que XTCP use el mismo
 # numero en TCP no choca. Imprime la lista; avisos a stderr.
 udp_elegir_puerto() { # defecto
@@ -2200,15 +2205,23 @@ udp_elegir_puerto() { # defecto
             if [ "$ok" = 1 ]; then
                 ocupantes=$(puerto_ocupantes_udp "$p")
                 if [ -n "$ocupantes" ] && echo "$ocupantes" | grep -qvE 'vpnpack-udp'; then
-                    echo -e "${A}El puerto $p/udp lo usa otro servicio; elige otros.${N}" >&2; ok=0
+                    if [ "$p" = "53" ]; then
+                        echo -e "${A}El puerto 53/udp ya lo usa otro servicio (puede ser XDNS, SlowDNS/dnstt o el DNS del sistema); desactivalo primero o elige otro puerto.${N}" >&2
+                    else
+                        echo -e "${A}El puerto $p/udp lo usa otro servicio; elige otros.${N}" >&2
+                    fi
+                    ok=0
                 fi
             fi
         done
         case "$puertos" in ''|,*|*,|*,,*) ok=0 ;; esac
         if [ "$ok" != 1 ]; then
-            echo -e "${R}Puertos invalidos; ejemplo: 8080,90${N}" >&2
+            echo -e "${R}Puertos invalidos; ejemplo: 443${N}" >&2
             defecto="$puertos"; continue
         fi
+        case ",$puertos," in *,53,*)
+            echo -e "${A}Ojo: 53/udp choca con XDNS y SlowDNS; no pueden estar activos a la vez en ese puerto.${N}" >&2 ;;
+        esac
         echo "$puertos"; return 0
     done
 }
@@ -2230,6 +2243,10 @@ udp_mostrar_datos() {
     echo "Contrasena: $pass"
     echo "Sin SNI, sin Host y sin payload: solo servidor, puerto"
     echo "y contrasena. La contrasena es secreta, no la compartas."
+    case ",$(udp_puerto)," in *,53,*)
+        echo "Ojo: 53/udp choca con XDNS y SlowDNS; solo uno puede"
+        echo "estar activo a la vez en ese puerto." ;;
+    esac
     echo "Si la red bloquea UDP, este protocolo no pasara."
 }
 
@@ -2268,7 +2285,8 @@ $(udp_conf)
 EOF
     if [ -z "$1" ]; then
         echo -e "${B}$UDP_NOMBRE${N} (UDP directo propio, sin SNI, sin Host, sin payload)"
-        echo "Escucha directo en los puertos UDP publicos, sin Nginx."
+        echo "Escucha directo en el puerto UDP publico (defecto 443, parece QUIC), sin Nginx."
+        echo "XDNS queda aparte en 53/udp, asi que no chocan."
         echo "Solo pide contrasena: si no coincide, silencio total."
         echo
         puerto=$(udp_elegir_puerto "$puerto0")
@@ -2394,6 +2412,7 @@ proto_udp() {
             "$UDP_NOMBRE" "$(udp_puerto)"
         echo "$UDP_NOMBRE: UDP directo propio, sin SNI, sin Host y sin payload."
         echo "Solo servidor, puerto y contrasena en la app."
+        echo "Por defecto usa 443/udp (parece QUIC); XDNS queda en 53/udp."
         if udp_activo; then
             echo "Estado: activado en los puertos UDP $(udp_puerto)."
         else
