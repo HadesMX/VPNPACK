@@ -27,7 +27,7 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   propia con token secreto, compatible X CLOUD), V2Ray/Xray (VMess y VLESS,
   entrega el enlace), MEEKTLS (POST dentro de TLS detras de Nginx, ruta
   `/meektls` con token secreto, SNI y Host libres), XTCP (TCP crudo propio,
-  sin SNI/Host/payload, solo contrasena, directo en el puerto 8445 sin
+  sin SNI/Host/payload, solo contrasena, directo en los puertos 8080 y 90 sin
   Nginx) y SlowDNS (pendiente de dominio con registro NS).
 - **Herramientas**: puertos/firewall, prueba de velocidad, fail2ban,
   script desde el repo y desinstalar el panel (no borra protocolos
@@ -54,7 +54,7 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   de V2Ray a Nginx y cualquier otro SNI a SSH por SSL.
 - `vpnpack/tcp` — binario Go estatico del servidor XTCP (TCP crudo propio)
   (fuente `vpnpack/tcp.go`, solo stdlib; escucha directo en el puerto
-  publico, defecto 8445, sin Nginx; contrasena en `/etc/vpnpack/tcp.pass`
+  publicos, defecto 8080 y 90, sin Nginx; contrasena en `/etc/vpnpack/tcp.pass`
   con permisos 600, generada si no existe y nunca en el repo; limites
   por IP/global y de flujos). Sin SNI, sin Host y sin payload: saludo
   con prueba HMAC de la contrasena (si no coincide, cierre en silencio)

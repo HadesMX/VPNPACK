@@ -26,13 +26,13 @@ MEEKTLS_PEM="$CONF/meektls.pem"
 MEEKTLS_SITIO="/etc/nginx/sites-available/vpnpack-meektls"
 MEEKTLS_ACTIVO_SITIO="/etc/nginx/sites-enabled/vpnpack-meektls"
 # XTCP (TCP crudo propio): sin SNI/Host/payload, solo contrasena.
-# Escucha directo en su puerto publico (defecto 8445), sin Nginx.
+# Escucha directo en sus puertos publicos (defecto 8080 y 90), sin Nginx.
 # Nombre visible facil de cambiar: TCP_NOMBRE (el binario, el
 # servicio y los archivos internos siguen llamandose tcp).
 TCP_NOMBRE="XTCP"
 TCP_CONF="$CONF/tcp.conf"
 TCP_PASS="$CONF/tcp.pass"
-TCP_PUERTO_DEFECTO=8445
+TCP_PUERTOS_DEFECTO="8080,90"
 REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"  
 VERSION="1.0"
 
@@ -165,12 +165,12 @@ celda_meektls() {
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "MEEKTLS" "$texto_puerto"
 }
 
-# XTCP escucha directo en su puerto publico (sin Nginx): ON si
-# su servicio esta activo; puerto = el guardado.
+# XTCP escucha directo en sus puertos publicos (sin Nginx): ON si
+# su servicio esta activo; puertos = los guardados.
 celda_tcp() {
     local puerto="" estado="OFF" color="$R" texto_puerto="—"
     puerto=$(tcp_puerto 2>/dev/null)
-    case "$puerto" in ''|*[!0-9]*) puerto="$TCP_PUERTO_DEFECTO" ;; esac
+    case "$puerto" in ''|*[!0-9,]*) puerto="$TCP_PUERTOS_DEFECTO" ;; esac
     if systemctl is-active --quiet vpnpack-tcp 2>/dev/null; then
         estado="ON"; color="$V"; texto_puerto=":$puerto"
     fi
@@ -1811,16 +1811,18 @@ proto_meektls() {
 # Protocolo propio sin SNI, sin Host y sin payload: saludo con
 # prueba HMAC de la contrasena (si no coincide, cierre en
 # silencio) y tramas AES-256-GCM multiplexadas. El binario Go
-# escucha DIRECTO en el puerto publico (defecto 8445), sin
+# escucha DIRECTO en los puertos publicos (defecto 8080 y 90), sin
 # Nginx de por medio. La contrasena vive en $TCP_PASS (600,
 # fuera del repo; se genera si no existe) y el servidor la lee
-# en cada saludo. Registro guardado: $TCP_CONF -> "puerto activo"
+# en cada saludo. Registro: $TCP_CONF -> "puertos activo" (ej. 8080,90 1)
 tcp_conf() {
     local puerto="" activo=""
     if [ -f "$TCP_CONF" ]; then
         read -r puerto activo < "$TCP_CONF" 2>/dev/null
     fi
-    case "$puerto" in ''|*[!0-9]*) puerto="$TCP_PUERTO_DEFECTO" ;; esac
+    # Migracion: el defecto anterior 8445 pasa a 8080,90.
+    [ "$puerto" = "8445" ] && puerto="$TCP_PUERTOS_DEFECTO"
+    case "$puerto" in ''|*[!0-9,]*|,*|*,|*,,*) puerto="$TCP_PUERTOS_DEFECTO" ;; esac
     case "$activo" in 1) ;; *) activo=0 ;; esac
     echo "$puerto $activo"
 }
@@ -1858,29 +1860,35 @@ tcp_pass_asegurar() {
     chmod 600 "$TCP_PASS"
 }
 
-# Pregunta el puerto hasta que sea valido y este libre (o lo
-# escuche el propio servicio TCP). Imprime el puerto elegido;
-# avisos y prompt van a stderr.
+# Pregunta los puertos (lista separada por coma, defecto
+# 8080,90) hasta que sean validos y esten libres (o los escuche
+# el propio servicio TCP). Imprime la lista; avisos a stderr.
 tcp_elegir_puerto() { # defecto
-    local defecto="$1" puerto ocupantes
+    local defecto="$1" puertos p ocupantes vistos
     while true; do
-        puerto=$(preguntar_puerto "$defecto")
-        case "$puerto" in ''|*[!0-9]*)
-            echo -e "${R}Puerto invalido.${N}" >&2; continue ;;
-        esac
-        if [ "$puerto" -lt 1 ] || [ "$puerto" -gt 65535 ] \
-           || [ "$puerto" = "22" ]; then
-            echo -e "${R}Ese puerto no sirve.${N}" >&2
-            defecto="$puerto"; continue
+        read -rp "Puertos [$defecto]: " puertos
+        puertos="${puertos:-$defecto}"
+        puertos=$(echo "$puertos" | tr -d ' ')
+        vistos=" "
+        local ok=1
+        for p in ${puertos//,/ }; do
+            case "$p" in ''|*[!0-9]*) ok=0 ;; esac
+            if [ "$ok" = 1 ] && { [ "$p" -lt 1 ] || [ "$p" -gt 65535 ] || [ "$p" = "22" ]; }; then ok=0; fi
+            case "$vistos" in *" $p "*) ok=0 ;; esac
+            vistos="$vistos$p "
+            if [ "$ok" = 1 ]; then
+                ocupantes=$(puerto_ocupantes "$p")
+                if [ -n "$ocupantes" ] && echo "$ocupantes" | grep -qvE 'vpnpack-tcp'; then
+                    echo -e "${A}El puerto $p lo usa otro servicio; elige otros.${N}" >&2; ok=0
+                fi
+            fi
+        done
+        case "$puertos" in ''|,*|*,|*,,*) ok=0 ;; esac
+        if [ "$ok" != 1 ]; then
+            echo -e "${R}Puertos invalidos; ejemplo: 8080,90${N}" >&2
+            defecto="$puertos"; continue
         fi
-        ocupantes=$(puerto_ocupantes "$puerto")
-        if [ -n "$ocupantes" ] \
-           && echo "$ocupantes" | grep -qvE 'vpnpack-tcp'; then
-            echo -e "${A}El puerto $puerto lo usa otro servicio; elige otro.${N}" >&2
-            defecto="$puerto"; continue
-        fi
-        echo "$puerto"
-        return 0
+        echo "$puertos"; return 0
     done
 }
 
@@ -1897,7 +1905,7 @@ tcp_mostrar_datos() {
     else
         echo "Estado: desactivado (usa Instalar/activar)"
     fi
-    echo "Servidor: $(ip_publica)  Puerto: $(tcp_puerto)"
+    echo "Servidor: $(ip_publica)  Puertos: $(tcp_puerto)"
     echo "Contrasena: $pass"
     echo "Sin SNI, sin Host y sin payload: solo servidor, puerto"
     echo "y contrasena. La contrasena es secreta, no la compartas."
@@ -1938,7 +1946,7 @@ $(tcp_conf)
 EOF
     if [ -z "$1" ]; then
         echo -e "${B}$TCP_NOMBRE${N} (TCP crudo propio, sin SNI, sin Host, sin payload)"
-        echo "Escucha directo en el puerto publico, sin Nginx."
+        echo "Escucha directo en los puertos publicos, sin Nginx."
         echo "Solo pide contrasena: si no coincide, cierra en silencio."
         echo
         puerto=$(tcp_elegir_puerto "$puerto0")
@@ -1966,7 +1974,7 @@ EOF
 Description=$TCP_NOMBRE (TCP crudo propio, sin SNI/Host/payload, solo contrasena)
 After=network.target
 [Service]
-ExecStart=/usr/local/bin/vpnpack-tcp --port $puerto --pass-file $TCP_PASS --max-global 128 --max-ip 16 --max-streams 64 --pad 1
+ExecStart=/usr/local/bin/vpnpack-tcp --ports $puerto --pass-file $TCP_PASS --max-global 128 --max-ip 16 --max-streams 64 --pad 1
 Restart=always
 NoNewPrivileges=true
 PrivateTmp=true
@@ -1979,16 +1987,19 @@ EOF
     systemctl enable vpnpack-tcp >/dev/null 2>&1
     systemctl restart vpnpack-tcp
     sleep 1
-    if ! systemctl is-active --quiet vpnpack-tcp \
-       || [ -z "$(puerto_ocupantes "$puerto")" ]; then
+    local falta=0 pp
+    for pp in ${puerto//,/ }; do
+        [ -z "$(puerto_ocupantes "$pp")" ] && falta=1
+    done
+    if ! systemctl is-active --quiet vpnpack-tcp || [ "$falta" = 1 ]; then
         echo -e "${R}El servidor $TCP_NOMBRE no arranco; revirtiendo.${N}"
         tcp_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
 
-    abrir_puerto "$puerto/tcp"
+    for pp in ${puerto//,/ }; do abrir_puerto "$pp/tcp"; done
     rm -rf "$respaldo"
-    echo -e "${V}Listo: $TCP_NOMBRE directo en el puerto $puerto (sin Nginx)${N}"
-    echo "Abre tambien el puerto $puerto/tcp en el firewall de tu"
+    echo -e "${V}Listo: $TCP_NOMBRE directo en los puertos $puerto (sin Nginx)${N}"
+    echo "Abre tambien los puertos $puerto/tcp en el firewall de tu"
     echo "proveedor (AWS, etc.) si lo tiene cerrado."
     tcp_mostrar_datos
     pausa
@@ -2008,7 +2019,7 @@ EOF
     echo "$puerto 0" > "$TCP_CONF"
     systemctl disable --now vpnpack-tcp 2>/dev/null
     rm -rf "$respaldo"
-    echo -e "${A}$TCP_NOMBRE desactivado (puerto, contrasena y config guardados).${N}"
+    echo -e "${A}$TCP_NOMBRE desactivado (puertos, contrasena y config guardados).${N}"
     pausa
 }
 
@@ -2020,7 +2031,7 @@ tcp_cambiar_puerto() {
     else
         mkdir -p "$CONF"
         echo "$puerto 0" > "$TCP_CONF"
-        echo -e "${V}Puerto $puerto guardado; se aplica al activar $TCP_NOMBRE.${N}"
+        echo -e "${V}Puertos $puerto guardados; se aplican al activar $TCP_NOMBRE.${N}"
         pausa
     fi
 }
@@ -2057,18 +2068,18 @@ proto_tcp() {
     local op
     while true; do
         encabezado
-        printf " ${V}%s${N}  ${G}puerto :%s · directo, sin Nginx${N}\n" \
+        printf " ${V}%s${N}  ${G}puertos :%s · directo, sin Nginx${N}\n" \
             "$TCP_NOMBRE" "$(tcp_puerto)"
         echo "$TCP_NOMBRE: TCP crudo propio, sin SNI, sin Host y sin payload."
         echo "Solo servidor, puerto y contrasena en la app."
         if tcp_activo; then
-            echo "Estado: activado en el puerto $(tcp_puerto)."
+            echo "Estado: activado en los puertos $(tcp_puerto)."
         else
             echo "Estado: desactivado."
         fi
         echo
         opciones 1 "Instalar/activar"    2 "Desactivar"
-        opciones 3 "Cambiar puerto"      4 "Cambiar contraseña"
+        opciones 3 "Cambiar puertos"      4 "Cambiar contraseña"
         opciones 5 "Ver datos"           0 "Volver"
         echo
         read -rp "► Elige una opción: " op

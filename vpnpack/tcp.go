@@ -1,6 +1,6 @@
 // XTCP (Go, solo stdlib): tunel TCP crudo multiplexado,
 // sin SNI, sin Host y sin payload. Solo contrasena. Escucha
-// directo en el puerto publico (defecto 8445), sin Nginx.
+// directo en los puertos publicos (defecto 8080 y 90), sin Nginx.
 //
 // Contrato con el cliente (no cambiar sin cambiar la app):
 //   - Saludo cliente->servidor: 32 bytes de sal aleatoria +
@@ -40,7 +40,7 @@
 //
 // Uso:
 //
-//	tcp --port 8445 --pass-file /etc/vpnpack/tcp.pass \
+//	tcp --ports 8080,90 --pass-file /etc/vpnpack/tcp.pass \
 //	    [--max-global 128] [--max-ip 16] [--max-streams 64] [--pad 1]
 package main
 
@@ -97,7 +97,8 @@ func registrar(formato string, args ...interface{}) {
 }
 
 type config struct {
-	port           int
+	ports          string
+	port           int // legado: --port, un solo puerto
 	bind           string
 	passFile       string
 	maxGlobal      int // conexiones
@@ -111,7 +112,7 @@ type config struct {
 
 func configDefecto() *config {
 	return &config{
-		port:           8445,
+		ports:          "8080,90",
 		passFile:       "/etc/vpnpack/tcp.pass",
 		maxGlobal:      128,
 		maxIP:          16,
@@ -769,9 +770,29 @@ func (srv *servidor) leerFlujo(s *sesion, f *flujo, conn net.Conn) {
 	}
 }
 
+func parsePuertos(cfg *config) ([]int, bool) {
+	texto := cfg.ports
+	if cfg.port != 0 {
+		texto = strconv.Itoa(cfg.port)
+	}
+	vistos := map[int]bool{}
+	var puertos []int
+	for _, parte := range strings.Split(texto, ",") {
+		parte = strings.TrimSpace(parte)
+		n, err := strconv.Atoi(parte)
+		if err != nil || n < 1 || n > 65535 || vistos[n] {
+			return nil, false
+		}
+		vistos[n] = true
+		puertos = append(puertos, n)
+	}
+	return puertos, len(puertos) > 0
+}
+
 func main() {
 	cfg := configDefecto()
-	flag.IntVar(&cfg.port, "port", cfg.port, "puerto publico XTCP directo")
+	flag.StringVar(&cfg.ports, "ports", cfg.ports, "puertos publicos XTCP directos, separados por coma")
+	flag.IntVar(&cfg.port, "port", 0, "legado: un solo puerto publico XTCP")
 	flag.StringVar(&cfg.bind, "bind", cfg.bind, "direccion de escucha (vacio = todas)")
 	flag.StringVar(&cfg.passFile, "pass-file", cfg.passFile, "archivo de la contrasena")
 	flag.IntVar(&cfg.maxGlobal, "max-global", cfg.maxGlobal, "limite global de conexiones")
@@ -782,18 +803,24 @@ func main() {
 	flag.IntVar(&cfg.pad, "pad", cfg.pad, "1 = relleno aleatorio en cada trama")
 	flag.IntVar(&cfg.allowPrivate, "allow-private", 0, "1 = permitir destinos privados/loopback (solo pruebas)")
 	flag.Parse()
-	if cfg.port < 1 || cfg.port > 65535 || cfg.maxGlobal < 1 ||
+	puertos, okPuertos := parsePuertos(cfg)
+	if !okPuertos || cfg.maxGlobal < 1 ||
 		cfg.maxIP < 1 || cfg.maxStreams < 1 || cfg.passFile == "" {
 		registrar("configuracion invalida")
 		os.Exit(1)
 	}
 
 	srv := &servidor{cfg: cfg, lim: nuevosLimites(cfg.maxGlobal, cfg.maxIP)}
-	escucha, err := net.Listen("tcp",
-		net.JoinHostPort(cfg.bind, strconv.Itoa(cfg.port)))
-	if err != nil {
-		registrar("no se pudo escuchar: %v", err)
-		os.Exit(1)
+	var escuchas []net.Listener
+	for _, puerto := range puertos {
+		escucha, err := net.Listen("tcp",
+			net.JoinHostPort(cfg.bind, strconv.Itoa(puerto)))
+		if err != nil {
+			registrar("no se pudo escuchar en %d: %v", puerto, err)
+			for _, e := range escuchas { e.Close() }
+			os.Exit(1)
+		}
+		escuchas = append(escuchas, escucha)
 	}
 	// Conteos cada minuto; sin contrasena, IP ni destinos.
 	go func() {
@@ -808,20 +835,23 @@ func main() {
 				srv.ct.bytesSubida.Load(), srv.ct.bytesBajada.Load())
 		}
 	}()
-	registrar("%s escuchando en %s", nombreProtocolo, escucha.Addr())
-	for {
-		cliente, err := escucha.Accept()
-		if err != nil {
-			continue
-		}
-		if !srv.lim.tomarGlobal() {
-			srv.ct.rechazadas.Add(1)
-			cliente.Close() // en silencio, como un saludo malo
-			continue
-		}
-		go func(c net.Conn) {
-			defer srv.lim.soltarGlobal()
-			srv.atender(c)
-		}(cliente)
+	for _, escucha := range escuchas {
+		registrar("%s escuchando en %s", nombreProtocolo, escucha.Addr())
+		go func(escucha net.Listener) {
+			for {
+				cliente, err := escucha.Accept()
+				if err != nil { continue }
+				if !srv.lim.tomarGlobal() {
+					srv.ct.rechazadas.Add(1)
+					cliente.Close()
+					continue
+				}
+				go func(c net.Conn) {
+					defer srv.lim.soltarGlobal()
+					srv.atender(c)
+				}(cliente)
+			}
+		}(escucha)
 	}
+	select {}
 }
