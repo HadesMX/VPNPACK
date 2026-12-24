@@ -28,7 +28,11 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   entrega el enlace), MEEKTLS (POST dentro de TLS detras de Nginx, ruta
   `/meektls` con token secreto, SNI y Host libres), XTCP (TCP crudo propio,
   sin SNI/Host/payload, solo contrasena, directo en los puertos 8080 y 90 sin
-  Nginx) y SlowDNS (pendiente de dominio con registro NS).
+  Nginx), XUDP (UDP directo propio, sin SNI/Host/payload, solo contrasena,
+  directo en los puertos UDP 8080 y 90 sin Nginx), XDNS (tunel propio en
+  consultas DNS TXT, UDP 53, exige dominio con registro NS hacia el VPS;
+  sin dominio no se instala) y SlowDNS (pendiente de dominio con registro
+  NS; comparte el puerto 53 con XDNS, no pueden estar activos a la vez).
 - **Herramientas**: puertos/firewall, prueba de velocidad, fail2ban,
   script desde el repo y desinstalar el panel (no borra protocolos
   ni usuarios).
@@ -63,6 +67,30 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   `nombreProtocolo` de `tcp.go`); las cadenas del contrato con la app
   no cambian con el nombre. En la app es un modo con campos
   servidor/puerto/contrasena.
+- `vpnpack/udp` — binario Go estatico del servidor XUDP (UDP directo propio)
+  (fuente `vpnpack/udp.go`, solo stdlib; escucha directo en los puertos UDP
+  publicos, defecto 8080 y 90, sin Nginx; contrasena en
+  `/etc/vpnpack/udp.pass` con permisos 600, generada si no existe y nunca en
+  el repo; limites por IP/global y de flujos). Sin SNI, sin Host y sin
+  payload: saludo con prueba HMAC de la contrasena (si no coincide,
+  silencio total) y tramas AES-256-GCM multiplexadas con fiabilidad propia
+  (seq por flujo, ACK acumulado, retransmision a los ~600 ms, ventana de
+  64 tramas o 256 KB por flujo, sesiones que expiran a los ~120 s). En la
+  app es un modo con campos servidor/puerto/contrasena. Si la red bloquea
+  UDP, no pasa.
+- `vpnpack/dns` — binario Go estatico del servidor XDNS (tunel propio en
+  DNS TXT) (fuente `vpnpack/dns.go`, solo stdlib; escucha UDP 53 y exige
+  dominio con registro NS hacia el VPS: el panel lo pide y sin dominio no
+  instala; contrasena en `/etc/vpnpack/dns.pass` con permisos 600, generada
+  si no existe y nunca en el repo; limites por IP de origen/global y de
+  flujos). Sin SNI, sin Host y sin payload: cada consulta TXT lleva una
+  trama AES-256-GCM en el qname (base32) y cada respuesta TXT trae una
+  trama de bajada o PAD, con la misma fiabilidad que XUDP y retransmision
+  en los polls siguientes. Lento por diseno (una trama por consulta,
+  DATA de bajada de hasta 512 bytes) y depende de que el resolver no
+  cachee ni filtre TXT. En la app es un modo con campos
+  dominio/contrasena (y el resolver que elija el cliente). SlowDNS
+  tambien usaria el puerto 53: no pueden estar activos a la vez.
 - `vpnpack/limitar.sh` — limitador de conexiones/vencimientos.
 - Datos en el VPS: `/etc/vpnpack/` (usuarios.db, certificados, clientes).
 
@@ -70,6 +98,10 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
 
 - Todo con `apt-get` y systemd; el WebSocket es binario Go, sin Python.
 - Idempotente: reinstalar un protocolo no rompe lo demas; la config
-- **No probado todavia en un VPS real**: solo sintaxis revisada.
+- **No probado todavia en un VPS real**: sintaxis revisada y, para XUDP y
+  XDNS, pruebas locales del contrato con cliente propio
+  (`go test udp.go udp_test.go` y `go test dns.go dns_test.go` en
+  `vpnpack/`; el entorno de desarrollo bloquea las respuestas UDP por
+  socket, asi que esas pruebas llaman directo al manejador).
   Antes de usarlo en produccion, probarlo en una maquina de prueba
   y abrir los puertos en el firewall del proveedor (AWS, etc.).

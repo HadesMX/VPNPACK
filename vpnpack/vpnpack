@@ -33,6 +33,21 @@ TCP_NOMBRE="XTCP"
 TCP_CONF="$CONF/tcp.conf"
 TCP_PASS="$CONF/tcp.pass"
 TCP_PUERTOS_DEFECTO="8080,90"
+# XUDP (UDP directo propio): sin SNI/Host/payload, solo
+# contrasena. Escucha directo en sus puertos UDP publicos
+# (defecto 8080 y 90, los mismos numeros que XTCP pero UDP),
+# sin Nginx.
+UDP_NOMBRE="XUDP"
+UDP_CONF="$CONF/udp.conf"
+UDP_PASS="$CONF/udp.pass"
+UDP_PUERTOS_DEFECTO="8080,90"
+# XDNS (tunel propio en consultas DNS TXT): escucha UDP 53 y
+# exige un dominio con registro NS hacia este servidor. Sin
+# SNI/Host/payload: solo dominio y contrasena. SlowDNS tambien
+# usaria el puerto 53: no pueden estar activos a la vez.
+DNS_NOMBRE="XDNS"
+DNS_CONF="$CONF/dns.conf"
+DNS_PASS="$CONF/dns.pass"
 REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"  
 VERSION="1.0"
 
@@ -177,6 +192,27 @@ celda_tcp() {
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "$TCP_NOMBRE" "$texto_puerto"
 }
 
+# XUDP escucha directo en sus puertos UDP publicos (sin
+# Nginx): ON si su servicio esta activo; puertos = guardados.
+celda_udp() {
+    local puerto="" estado="OFF" color="$R" texto_puerto="—"
+    puerto=$(udp_puerto 2>/dev/null)
+    case "$puerto" in ''|*[!0-9,]*) puerto="$UDP_PUERTOS_DEFECTO" ;; esac
+    if systemctl is-active --quiet vpnpack-udp 2>/dev/null; then
+        estado="ON"; color="$V"; texto_puerto=":$puerto"
+    fi
+    printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "$UDP_NOMBRE" "$texto_puerto"
+}
+
+# XDNS escucha UDP 53: ON si su servicio esta activo.
+celda_dns() {
+    local estado="OFF" color="$R" texto_puerto="—"
+    if systemctl is-active --quiet vpnpack-dns 2>/dev/null; then
+        estado="ON"; color="$V"; texto_puerto=":53"
+    fi
+    printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "$DNS_NOMBRE" "$texto_puerto"
+}
+
 estado() {
     printf " ${V}ESTADO AHORA${N}\n"
     celda_servicio "OpenSSH" "ssh" "sshd" "22"
@@ -185,6 +221,8 @@ estado() {
     celda_v2ray; echo
     celda_meektls
     celda_tcp; echo
+    celda_udp
+    celda_dns; echo
     celda_servicio "SlowDNS" "" "dnstt" "53"
     celda_servicio "Fail2ban" "fail2ban" "fail2ban" ""; echo
 }
@@ -411,6 +449,11 @@ EOF
 # Lineas de ss que escuchan en el puerto TCP dado.
 puerto_ocupantes() {
     ss -tlnp 2>/dev/null | awk -v p=":$1" '$4 ~ p"$" {print}'
+}
+
+# Lineas de ss que escuchan en el puerto UDP dado.
+puerto_ocupantes_udp() {
+    ss -ulnp 2>/dev/null | awk -v p=":$1" '$4 ~ p"$" {print}'
 }
 
 # Escribe el stream de Nginx segun el estado guardado (sin
@@ -2094,6 +2137,602 @@ proto_tcp() {
     done
 }
 
+# ---------------- XUDP (UDP directo propio) ----------------
+# Protocolo propio sin SNI, sin Host y sin payload: saludo con
+# prueba HMAC de la contrasena (si no coincide, silencio total)
+# y tramas AES-256-GCM multiplexadas con fiabilidad propia
+# (seq, ACK acumulado y retransmision). El binario Go escucha
+# DIRECTO en los puertos UDP publicos (defecto 8080 y 90), sin
+# Nginx. La contrasena vive en $UDP_PASS (600, fuera del repo;
+# se genera si no existe) y el servidor la lee en cada saludo.
+# Registro: $UDP_CONF -> "puertos activo" (ej. 8080,90 1)
+udp_conf() {
+    local puerto="" activo=""
+    if [ -f "$UDP_CONF" ]; then
+        read -r puerto activo < "$UDP_CONF" 2>/dev/null
+    fi
+    case "$puerto" in ''|*[!0-9,]*|,*|*,|*,,*) puerto="$UDP_PUERTOS_DEFECTO" ;; esac
+    case "$activo" in 1) ;; *) activo=0 ;; esac
+    echo "$puerto $activo"
+}
+
+udp_activo() {
+    local puerto activo
+    read -r puerto activo <<EOF
+$(udp_conf)
+EOF
+    [ "$activo" = "1" ]
+}
+
+udp_puerto() {
+    local puerto activo
+    read -r puerto activo <<EOF
+$(udp_conf)
+EOF
+    echo "$puerto"
+}
+
+udp_pass_asegurar() {
+    mkdir -p "$CONF"
+    if [ ! -s "$UDP_PASS" ]; then
+        tcp_generar_pass > "$UDP_PASS"
+    fi
+    chmod 600 "$UDP_PASS"
+}
+
+# Pregunta los puertos UDP (lista separada por coma, defecto
+# 8080,90) hasta que sean validos y esten libres en UDP (o los
+# escuche el propio servicio XUDP). Ojo: que XTCP use el mismo
+# numero en TCP no choca. Imprime la lista; avisos a stderr.
+udp_elegir_puerto() { # defecto
+    local defecto="$1" puertos p ocupantes vistos
+    while true; do
+        read -rp "Puertos UDP [$defecto]: " puertos
+        puertos="${puertos:-$defecto}"
+        puertos=$(echo "$puertos" | tr -d ' ')
+        vistos=" "
+        local ok=1
+        for p in ${puertos//,/ }; do
+            case "$p" in ''|*[!0-9]*) ok=0 ;; esac
+            if [ "$ok" = 1 ] && { [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; }; then ok=0; fi
+            case "$vistos" in *" $p "*) ok=0 ;; esac
+            vistos="$vistos$p "
+            if [ "$ok" = 1 ]; then
+                ocupantes=$(puerto_ocupantes_udp "$p")
+                if [ -n "$ocupantes" ] && echo "$ocupantes" | grep -qvE 'vpnpack-udp'; then
+                    echo -e "${A}El puerto $p/udp lo usa otro servicio; elige otros.${N}" >&2; ok=0
+                fi
+            fi
+        done
+        case "$puertos" in ''|,*|*,|*,,*) ok=0 ;; esac
+        if [ "$ok" != 1 ]; then
+            echo -e "${R}Puertos invalidos; ejemplo: 8080,90${N}" >&2
+            defecto="$puertos"; continue
+        fi
+        echo "$puertos"; return 0
+    done
+}
+
+# Datos para configurar la app (solo se muestran en pantalla del
+# servidor; la contrasena no sale de aqui ni va al repo).
+udp_mostrar_datos() {
+    local pass
+    udp_pass_asegurar
+    pass=$(cat "$UDP_PASS")
+    echo
+    echo -e "${B}Datos para la app ($UDP_NOMBRE):${N}"
+    if udp_activo; then
+        echo "Estado: activado"
+    else
+        echo "Estado: desactivado (usa Instalar/activar)"
+    fi
+    echo "Servidor: $(ip_publica)  Puertos UDP: $(udp_puerto)"
+    echo "Contrasena: $pass"
+    echo "Sin SNI, sin Host y sin payload: solo servidor, puerto"
+    echo "y contrasena. La contrasena es secreta, no la compartas."
+    echo "Si la red bloquea UDP, este protocolo no pasara."
+}
+
+udp_respaldo_guardar() { # directorio
+    mkdir -p "$1"
+    [ -f "$UDP_CONF" ] && cp -a "$UDP_CONF" "$1/udpconf"
+    [ -f /etc/systemd/system/vpnpack-udp.service ] \
+        && cp -a /etc/systemd/system/vpnpack-udp.service "$1/udpservice"
+    return 0
+}
+
+udp_respaldo_restaurar() { # directorio
+    if [ -f "$1/udpconf" ]; then cp -a "$1/udpconf" "$UDP_CONF"; else rm -f "$UDP_CONF"; fi
+    if [ -f "$1/udpservice" ]; then
+        cp -a "$1/udpservice" /etc/systemd/system/vpnpack-udp.service
+    else
+        rm -f /etc/systemd/system/vpnpack-udp.service
+    fi
+}
+
+# Revierte archivos y servicio. Usa UDP_ESTABA (1/0) del llamador.
+udp_revertir() { # directorio_respaldo
+    udp_respaldo_restaurar "$1"
+    systemctl daemon-reload 2>/dev/null
+    if [ "${UDP_ESTABA:-0}" = "1" ]; then
+        systemctl restart vpnpack-udp 2>/dev/null
+    else
+        systemctl stop vpnpack-udp 2>/dev/null
+    fi
+}
+
+udp_instalar() { # [puertos] sin preguntar si viene dado
+    local puerto0 activo0 puerto respaldo
+    read -r puerto0 activo0 <<EOF
+$(udp_conf)
+EOF
+    if [ -z "$1" ]; then
+        echo -e "${B}$UDP_NOMBRE${N} (UDP directo propio, sin SNI, sin Host, sin payload)"
+        echo "Escucha directo en los puertos UDP publicos, sin Nginx."
+        echo "Solo pide contrasena: si no coincide, silencio total."
+        echo
+        puerto=$(udp_elegir_puerto "$puerto0")
+    else
+        puerto="$1"
+    fi
+    if [ ! -x "$BASE/udp" ]; then
+        echo -e "${R}Falta $BASE/udp (binario Go); actualiza el script.${N}"
+        pausa; return
+    fi
+
+    mkdir -p "$CONF"
+    udp_pass_asegurar
+
+    respaldo=$(mktemp -d)
+    udp_respaldo_guardar "$respaldo"
+    UDP_ESTABA=0
+    systemctl is-active --quiet vpnpack-udp 2>/dev/null && UDP_ESTABA=1
+
+    echo "$puerto 1" > "$UDP_CONF"
+    cp "$BASE/udp" /usr/local/bin/vpnpack-udp
+    chmod +x /usr/local/bin/vpnpack-udp
+    cat > /etc/systemd/system/vpnpack-udp.service <<EOF
+[Unit]
+Description=$UDP_NOMBRE (UDP directo propio, sin SNI/Host/payload, solo contrasena)
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/vpnpack-udp --ports $puerto --pass-file $UDP_PASS --max-global 128 --max-ip 16 --max-streams 64
+Restart=always
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable vpnpack-udp >/dev/null 2>&1
+    systemctl restart vpnpack-udp
+    sleep 1
+    local falta=0 pp
+    for pp in ${puerto//,/ }; do
+        [ -z "$(puerto_ocupantes_udp "$pp")" ] && falta=1
+    done
+    if ! systemctl is-active --quiet vpnpack-udp || [ "$falta" = 1 ]; then
+        echo -e "${R}El servidor $UDP_NOMBRE no arranco; revirtiendo.${N}"
+        udp_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    for pp in ${puerto//,/ }; do abrir_puerto "$pp/udp"; done
+    rm -rf "$respaldo"
+    echo -e "${V}Listo: $UDP_NOMBRE directo en los puertos $puerto/udp (sin Nginx)${N}"
+    echo "Abre tambien los puertos $puerto/udp en el firewall de tu"
+    echo "proveedor (AWS, etc.) si lo tiene cerrado."
+    udp_mostrar_datos
+    pausa
+}
+
+udp_desactivar() {
+    local puerto activo respaldo
+    read -r puerto activo <<EOF
+$(udp_conf)
+EOF
+    if [ "$activo" != "1" ] \
+       && ! systemctl is-active --quiet vpnpack-udp 2>/dev/null; then
+        echo -e "${A}$UDP_NOMBRE ya esta desactivado.${N}"; pausa; return
+    fi
+    respaldo=$(mktemp -d)
+    udp_respaldo_guardar "$respaldo"
+    echo "$puerto 0" > "$UDP_CONF"
+    systemctl disable --now vpnpack-udp 2>/dev/null
+    rm -rf "$respaldo"
+    echo -e "${A}$UDP_NOMBRE desactivado (puertos, contrasena y config guardados).${N}"
+    pausa
+}
+
+udp_cambiar_puerto() {
+    local puerto
+    puerto=$(udp_elegir_puerto "$(udp_puerto)")
+    if udp_activo; then
+        udp_instalar "$puerto"
+    else
+        mkdir -p "$CONF"
+        echo "$puerto 0" > "$UDP_CONF"
+        echo -e "${V}Puertos UDP $puerto guardados; se aplican al activar $UDP_NOMBRE.${N}"
+        pausa
+    fi
+}
+
+udp_cambiar_pass() {
+    local nueva confirma
+    echo "Nueva contrasena de $UDP_NOMBRE (vacia = generar una aleatoria)."
+    read -rsp "Contrasena: " nueva; echo
+    if [ -n "$nueva" ]; then
+        read -rsp "Repite la contrasena: " confirma; echo
+        if [ "$nueva" != "$confirma" ]; then
+            echo -e "${R}No coinciden; contrasena sin cambios.${N}"
+            pausa; return
+        fi
+    else
+        nueva=$(tcp_generar_pass)
+    fi
+    mkdir -p "$CONF"
+    printf '%s\n' "$nueva" > "$UDP_PASS.tmp"
+    chmod 600 "$UDP_PASS.tmp"
+    mv "$UDP_PASS.tmp" "$UDP_PASS"
+    chmod 600 "$UDP_PASS"
+    # El servidor lee la contrasena en cada saludo; reiniciar es
+    # solo para cortar las sesiones ya abiertas con la anterior.
+    if systemctl is-active --quiet vpnpack-udp 2>/dev/null; then
+        systemctl restart vpnpack-udp
+    fi
+    echo -e "${V}Contrasena cambiada.${N}"
+    udp_mostrar_datos
+    pausa
+}
+
+proto_udp() {
+    local op
+    while true; do
+        encabezado
+        printf " ${V}%s${N}  ${G}puertos UDP :%s · directo, sin Nginx${N}\n" \
+            "$UDP_NOMBRE" "$(udp_puerto)"
+        echo "$UDP_NOMBRE: UDP directo propio, sin SNI, sin Host y sin payload."
+        echo "Solo servidor, puerto y contrasena en la app."
+        if udp_activo; then
+            echo "Estado: activado en los puertos UDP $(udp_puerto)."
+        else
+            echo "Estado: desactivado."
+        fi
+        echo
+        opciones 1 "Instalar/activar"    2 "Desactivar"
+        opciones 3 "Cambiar puertos"      4 "Cambiar contraseña"
+        opciones 5 "Ver datos"           0 "Volver"
+        echo
+        read -rp "► Elige una opción: " op
+        case "$op" in
+            1) udp_instalar ;;
+            2) udp_desactivar ;;
+            3) udp_cambiar_puerto ;;
+            4) udp_cambiar_pass ;;
+            5) udp_mostrar_datos; pausa ;;
+            0) return ;;
+        esac
+    done
+}
+
+# ---------------- XDNS (tunel en DNS TXT propio) ----------------
+# Protocolo propio dentro de consultas DNS TXT: escucha UDP 53
+# y exige un dominio con registro NS apuntando a este servidor
+# (sin dominio no se instala). Sin SNI, sin Host y sin payload:
+# solo dominio y contrasena. Lento por diseno (una trama por
+# consulta). La contrasena vive en $DNS_PASS (600, fuera del
+# repo; se genera si no existe) y el servidor la lee en cada
+# consulta. Registro: $DNS_CONF -> "dominio activo"
+# (dominio "-" = aun sin dominio). SlowDNS tambien usaria el
+# puerto 53: XDNS y SlowDNS no pueden estar activos a la vez.
+dns_dominio_valido() { # dominio
+    local dominio
+    dominio=$(echo "$1" | tr 'A-Z' 'a-z')
+    [[ "$dominio" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] \
+        && [ "${#dominio}" -le 200 ]
+}
+
+dns_conf() {
+    local dominio="" activo=""
+    if [ -f "$DNS_CONF" ]; then
+        read -r dominio activo < "$DNS_CONF" 2>/dev/null
+    fi
+    dominio=$(echo "$dominio" | tr 'A-Z' 'a-z')
+    if [ "$dominio" != "-" ] && ! dns_dominio_valido "$dominio"; then
+        dominio="-"
+    fi
+    case "$activo" in 1) ;; *) activo=0 ;; esac
+    [ "$dominio" = "-" ] && activo=0
+    echo "$dominio $activo"
+}
+
+dns_activo() {
+    local dominio activo
+    read -r dominio activo <<EOF
+$(dns_conf)
+EOF
+    [ "$activo" = "1" ]
+}
+
+dns_dominio() {
+    local dominio activo
+    read -r dominio activo <<EOF
+$(dns_conf)
+EOF
+    echo "$dominio"
+}
+
+dns_pass_asegurar() {
+    mkdir -p "$CONF"
+    if [ ! -s "$DNS_PASS" ]; then
+        tcp_generar_pass > "$DNS_PASS"
+    fi
+    chmod 600 "$DNS_PASS"
+}
+
+# Explica el registro NS y pide el dominio hasta que sea valido.
+# Imprime el dominio en minusculas; vacio si cancela. Avisos y
+# explicacion a stderr.
+dns_pedir_dominio() { # defecto o "-"
+    local defecto="$1" dominio
+    {
+        echo -e "${B}$DNS_NOMBRE necesita un dominio con registro NS hacia este servidor.${N}"
+        echo "En tu proveedor DNS crea, por ejemplo:"
+        echo "  t.tudominio.com   NS   ns.tudominio.com"
+        echo "  ns.tudominio.com  A    $(ip_publica)"
+        echo "El subdominio que metas aqui es el del registro NS"
+        echo "(ej. t.tudominio.com); su NS debe apuntar a un host"
+        echo "que resuelva a la IP de este VPS. Sin ese registro el"
+        echo "tunel no llega. Es lento por diseno: una trama por"
+        echo "consulta DNS, y depende de que el resolver no cachee"
+        echo "ni filtre las respuestas TXT."
+        echo "Ojo: SlowDNS tambien usaria el puerto UDP 53; $DNS_NOMBRE"
+        echo "y SlowDNS no pueden estar activos a la vez."
+        echo
+    } >&2
+    while true; do
+        if [ -n "$defecto" ] && [ "$defecto" != "-" ]; then
+            read -rp "Dominio NS [$defecto] (vacio = ese): " dominio
+            dominio="${dominio:-$defecto}"
+        else
+            read -rp "Dominio NS (ej. t.tudominio.com, vacio = cancelar): " dominio
+            [ -n "$dominio" ] || return 0
+        fi
+        dominio=$(echo "$dominio" | tr -d ' ' | tr 'A-Z' 'a-z')
+        dominio="${dominio%.}"
+        if dns_dominio_valido "$dominio"; then
+            echo "$dominio"; return 0
+        fi
+        echo -e "${R}Dominio invalido; ejemplo: t.tudominio.com${N}" >&2
+    done
+}
+
+# Datos para configurar la app (solo se muestran en pantalla del
+# servidor; la contrasena no sale de aqui ni va al repo).
+dns_mostrar_datos() {
+    local pass dominio
+    dns_pass_asegurar
+    pass=$(cat "$DNS_PASS")
+    dominio=$(dns_dominio)
+    echo
+    echo -e "${B}Datos para la app ($DNS_NOMBRE):${N}"
+    if dns_activo; then
+        echo "Estado: activado en el puerto 53/udp"
+    else
+        echo "Estado: desactivado (usa Instalar/activar)"
+    fi
+    if [ "$dominio" = "-" ]; then
+        echo "Dominio: (sin dominio todavia; sin dominio no se instala)"
+    else
+        echo "Dominio: $dominio"
+    fi
+    echo "Contrasena: $pass"
+    echo "Recordatorio: el registro NS de $dominio debe apuntar a"
+    echo "un host que resuelva a $(ip_publica) (IP de este VPS),"
+    echo "y el puerto 53/udp debe estar abierto en el firewall de"
+    echo "tu proveedor (AWS, etc.). La contrasena es secreta."
+}
+
+dns_respaldo_guardar() { # directorio
+    mkdir -p "$1"
+    [ -f "$DNS_CONF" ] && cp -a "$DNS_CONF" "$1/dnsconf"
+    [ -f /etc/systemd/system/vpnpack-dns.service ] \
+        && cp -a /etc/systemd/system/vpnpack-dns.service "$1/dnsservice"
+    return 0
+}
+
+dns_respaldo_restaurar() { # directorio
+    if [ -f "$1/dnsconf" ]; then cp -a "$1/dnsconf" "$DNS_CONF"; else rm -f "$DNS_CONF"; fi
+    if [ -f "$1/dnsservice" ]; then
+        cp -a "$1/dnsservice" /etc/systemd/system/vpnpack-dns.service
+    else
+        rm -f /etc/systemd/system/vpnpack-dns.service
+    fi
+}
+
+# Revierte archivos y servicio. Usa DNS_ESTABA (1/0) del llamador.
+dns_revertir() { # directorio_respaldo
+    dns_respaldo_restaurar "$1"
+    systemctl daemon-reload 2>/dev/null
+    if [ "${DNS_ESTABA:-0}" = "1" ]; then
+        systemctl restart vpnpack-dns 2>/dev/null
+    else
+        systemctl stop vpnpack-dns 2>/dev/null
+    fi
+}
+
+dns_instalar() { # [dominio] sin preguntar si viene dado
+    local dominio0 activo0 dominio respaldo ocupantes
+    read -r dominio0 activo0 <<EOF
+$(dns_conf)
+EOF
+    if [ -z "$1" ]; then
+        dominio=$(dns_pedir_dominio "$dominio0")
+        if [ -z "$dominio" ]; then
+            echo -e "${A}Sin dominio no se instala $DNS_NOMBRE.${N}"
+            pausa; return
+        fi
+    else
+        dominio="$1"
+    fi
+    if ! dns_dominio_valido "$dominio"; then
+        echo -e "${R}Sin dominio valido no se instala $DNS_NOMBRE.${N}"
+        pausa; return
+    fi
+    if [ ! -x "$BASE/dns" ]; then
+        echo -e "${R}Falta $BASE/dns (binario Go); actualiza el script.${N}"
+        pausa; return
+    fi
+    ocupantes=$(puerto_ocupantes_udp 53)
+    if [ -n "$ocupantes" ] && echo "$ocupantes" | grep -qvE 'vpnpack-dns'; then
+        echo -e "${R}El puerto 53/udp ya lo usa otro servicio:${N}"
+        echo "$ocupantes"
+        echo "Puede ser SlowDNS/dnstt (no pueden estar activos a la"
+        echo "vez que $DNS_NOMBRE) o systemd-resolved. Desactivalo"
+        echo "primero; no se instala nada."
+        pausa; return
+    fi
+
+    mkdir -p "$CONF"
+    dns_pass_asegurar
+
+    respaldo=$(mktemp -d)
+    dns_respaldo_guardar "$respaldo"
+    DNS_ESTABA=0
+    systemctl is-active --quiet vpnpack-dns 2>/dev/null && DNS_ESTABA=1
+
+    echo "$dominio 1" > "$DNS_CONF"
+    cp "$BASE/dns" /usr/local/bin/vpnpack-dns
+    chmod +x /usr/local/bin/vpnpack-dns
+    cat > /etc/systemd/system/vpnpack-dns.service <<EOF
+[Unit]
+Description=$DNS_NOMBRE (tunel propio en DNS TXT, solo dominio y contrasena)
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/vpnpack-dns --port 53 --domain $dominio --pass-file $DNS_PASS --max-global 128 --max-ip 64 --max-streams 32
+Restart=always
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable vpnpack-dns >/dev/null 2>&1
+    systemctl restart vpnpack-dns
+    sleep 1
+    if ! systemctl is-active --quiet vpnpack-dns \
+       || [ -z "$(puerto_ocupantes_udp 53)" ]; then
+        echo -e "${R}El servidor $DNS_NOMBRE no arranco; revirtiendo.${N}"
+        dns_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    abrir_puerto "53/udp"
+    rm -rf "$respaldo"
+    echo -e "${V}Listo: $DNS_NOMBRE escuchando en 53/udp para $dominio${N}"
+    dns_mostrar_datos
+    pausa
+}
+
+dns_desactivar() {
+    local dominio activo respaldo
+    read -r dominio activo <<EOF
+$(dns_conf)
+EOF
+    if [ "$activo" != "1" ] \
+       && ! systemctl is-active --quiet vpnpack-dns 2>/dev/null; then
+        echo -e "${A}$DNS_NOMBRE ya esta desactivado.${N}"; pausa; return
+    fi
+    respaldo=$(mktemp -d)
+    dns_respaldo_guardar "$respaldo"
+    echo "$dominio 0" > "$DNS_CONF"
+    systemctl disable --now vpnpack-dns 2>/dev/null
+    rm -rf "$respaldo"
+    echo -e "${A}$DNS_NOMBRE desactivado (dominio, contrasena y config guardados).${N}"
+    pausa
+}
+
+dns_cambiar_dominio() {
+    local dominio
+    dominio=$(dns_pedir_dominio "$(dns_dominio)")
+    if [ -z "$dominio" ]; then
+        echo -e "${A}Dominio sin cambios.${N}"; pausa; return
+    fi
+    if dns_activo; then
+        dns_instalar "$dominio"
+    else
+        mkdir -p "$CONF"
+        echo "$dominio 0" > "$DNS_CONF"
+        echo -e "${V}Dominio $dominio guardado; se aplica al activar $DNS_NOMBRE.${N}"
+        pausa
+    fi
+}
+
+dns_cambiar_pass() {
+    local nueva confirma
+    echo "Nueva contrasena de $DNS_NOMBRE (vacia = generar una aleatoria)."
+    read -rsp "Contrasena: " nueva; echo
+    if [ -n "$nueva" ]; then
+        read -rsp "Repite la contrasena: " confirma; echo
+        if [ "$nueva" != "$confirma" ]; then
+            echo -e "${R}No coinciden; contrasena sin cambios.${N}"
+            pausa; return
+        fi
+    else
+        nueva=$(tcp_generar_pass)
+    fi
+    mkdir -p "$CONF"
+    printf '%s\n' "$nueva" > "$DNS_PASS.tmp"
+    chmod 600 "$DNS_PASS.tmp"
+    mv "$DNS_PASS.tmp" "$DNS_PASS"
+    chmod 600 "$DNS_PASS"
+    # El servidor lee la contrasena en cada consulta; reiniciar
+    # es solo para cortar las sesiones ya abiertas.
+    if systemctl is-active --quiet vpnpack-dns 2>/dev/null; then
+        systemctl restart vpnpack-dns
+    fi
+    echo -e "${V}Contrasena cambiada.${N}"
+    dns_mostrar_datos
+    pausa
+}
+
+proto_dns() {
+    local op dominio
+    while true; do
+        encabezado
+        dominio=$(dns_dominio)
+        printf " ${V}%s${N}  ${G}puerto UDP :53 · dominio %s${N}\n" \
+            "$DNS_NOMBRE" "$dominio"
+        echo "$DNS_NOMBRE: tunel propio en consultas DNS TXT, sin SNI/Host/payload."
+        echo "Solo dominio y contrasena en la app. Lento por diseno."
+        echo "Necesita registro NS del dominio hacia este servidor."
+        echo "SlowDNS tambien usaria el 53: no pueden estar activos a la vez."
+        if dns_activo; then
+            echo "Estado: activado para $dominio."
+        elif [ "$dominio" = "-" ]; then
+            echo "Estado: desactivado y sin dominio (sin dominio no se instala)."
+        else
+            echo "Estado: desactivado."
+        fi
+        echo
+        opciones 1 "Instalar/activar"    2 "Desactivar"
+        opciones 3 "Cambiar dominio"      4 "Cambiar contraseña"
+        opciones 5 "Ver datos"           0 "Volver"
+        echo
+        read -rp "► Elige una opción: " op
+        case "$op" in
+            1) dns_instalar ;;
+            2) dns_desactivar ;;
+            3) dns_cambiar_dominio ;;
+            4) dns_cambiar_pass ;;
+            5) dns_mostrar_datos; pausa ;;
+            0) return ;;
+        esac
+    done
+}
+
 # ---------------- V2Ray/Xray detras de Nginx ----------------
 # Compatible con la app X CLOUD: VMess/VLESS por WebSocket.
 # Xray escucha SOLO en 127.0.0.1 (puertos internos) y Nginx es la
@@ -2679,6 +3318,8 @@ proto_slowdns() {
     echo -e "${A}SlowDNS (dnstt) necesita un dominio con registro NS apuntando a esta IP.${N}"
     echo "Queda pendiente de tu dominio: cuando lo tengas, se instala dnstt-server"
     echo "con claves propias y servicio systemd en el puerto UDP 53."
+    echo "Ojo: $DNS_NOMBRE (protocolo propio, aparte de SlowDNS) tambien"
+    echo "usa el puerto UDP 53: no pueden estar activos a la vez."
     pausa
 }
 
@@ -2688,13 +3329,13 @@ menu_protocolos() {
         encabezado; estado
         echo " 1) OpenSSH        2) SSL+Nginx     3) WebSocket"
         echo " 4) V2Ray/Xray     5) MEEKTLS       6) $TCP_NOMBRE"
-        echo " 7) SlowDNS"
+        echo " 7) $UDP_NOMBRE           8) $DNS_NOMBRE            9) SlowDNS"
         echo " 0) Volver"
         read -rp "Opcion: " op
         case "$op" in
             1) proto_openssh;; 2) proto_stunnel;; 3) proto_ws;;
             4) proto_xray;; 5) proto_meektls;; 6) proto_tcp;;
-            7) proto_slowdns;;
+            7) proto_udp;; 8) proto_dns;; 9) proto_slowdns;;
             0) return;;
         esac
     done
@@ -2847,12 +3488,16 @@ herramienta_actualizar() {
     if curl -fsSL "$REPO_URL/vpnpack/vpnpack" -o /tmp/vpnpack.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/wsproxy" -o /tmp/wsproxy.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/meek" -o /tmp/meek.nuevo \
-       && curl -fsSL "$REPO_URL/vpnpack/tcp" -o /tmp/tcp.nuevo; then
+       && curl -fsSL "$REPO_URL/vpnpack/tcp" -o /tmp/tcp.nuevo \
+       && curl -fsSL "$REPO_URL/vpnpack/udp" -o /tmp/udp.nuevo \
+       && curl -fsSL "$REPO_URL/vpnpack/dns" -o /tmp/dns.nuevo; then
         install -m 755 /tmp/vpnpack.nuevo "/usr/local/bin/$COMANDO"
         mkdir -p "$BASE"
         install -m 755 /tmp/wsproxy.nuevo "$BASE/wsproxy"
         install -m 755 /tmp/meek.nuevo "$BASE/meek"
         install -m 755 /tmp/tcp.nuevo "$BASE/tcp"
+        install -m 755 /tmp/udp.nuevo "$BASE/udp"
+        install -m 755 /tmp/dns.nuevo "$BASE/dns"
         if [ -e /usr/local/bin/vpnpack-wsproxy ]; then
             install -m 755 /tmp/wsproxy.nuevo /usr/local/bin/vpnpack-wsproxy
             systemctl is-active --quiet vpnpack-ws 2>/dev/null \
@@ -2868,6 +3513,16 @@ herramienta_actualizar() {
             systemctl is-active --quiet vpnpack-tcp 2>/dev/null \
                 && systemctl restart vpnpack-tcp
         fi
+        if [ -e /usr/local/bin/vpnpack-udp ]; then
+            install -m 755 /tmp/udp.nuevo /usr/local/bin/vpnpack-udp
+            systemctl is-active --quiet vpnpack-udp 2>/dev/null \
+                && systemctl restart vpnpack-udp
+        fi
+        if [ -e /usr/local/bin/vpnpack-dns ]; then
+            install -m 755 /tmp/dns.nuevo /usr/local/bin/vpnpack-dns
+            systemctl is-active --quiet vpnpack-dns 2>/dev/null \
+                && systemctl restart vpnpack-dns
+        fi
         echo -e "${V}Actualizado. Vuelve a entrar con $COMANDO${N}"
     else
         echo -e "${R}No se pudo descargar la actualizacion.${N}"
@@ -2878,10 +3533,10 @@ herramienta_actualizar() {
 herramienta_desinstalar() {
     local r; read -rp "Quitar $MARCA? No borra protocolos ni usuarios. (s/n): " r
     [ "$r" = "s" ] || return
-    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-tcp 2>/dev/null
+    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-tcp vpnpack-udp vpnpack-dns 2>/dev/null
     rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO" "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
     nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
-    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-tcp
+    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns
     rm -f /etc/systemd/system/vpnpack-*.service /etc/systemd/system/vpnpack-*.timer
     systemctl daemon-reload
     echo -e "${V}Panel desinstalado. Datos en $CONF y $BASE quedan como respaldo.${N}"
@@ -2938,15 +3593,16 @@ menu_principal() {
     opciones 8  "OpenSSH"               9  "SSL/TLS+Nginx"
     opciones 10 "WebSocket"             11 "V2Ray/Xray"
     opciones 12 "MEEKTLS"               13 "$TCP_NOMBRE"
-    opciones 14 "SlowDNS"
+    opciones 14 "$UDP_NOMBRE"                15 "$DNS_NOMBRE"
+    opciones 16 "SlowDNS"
 
     seccion "HERRAMIENTAS"
-    opciones 15 "Puertos / firewall"    16 "Prueba de velocidad"
-    opciones 17 "Fail2ban"              18 "Bot de Telegram"
-    opciones 19 "Banner SSH"
+    opciones 17 "Puertos / firewall"    18 "Prueba de velocidad"
+    opciones 19 "Fail2ban"              20 "Bot de Telegram"
+    opciones 21 "Banner SSH"
 
     seccion "SISTEMA"
-    opciones 20 "Actualizar script"     21 "Desinstalar panel"
+    opciones 22 "Actualizar script"     23 "Desinstalar panel"
     opciones 0  "Salir"
     echo
 }
@@ -2962,11 +3618,12 @@ while true; do
         8) proto_openssh;;        9) proto_stunnel;;
         10) proto_ws;;            11) proto_xray;;
         12) proto_meektls;;       13) proto_tcp;;
-        14) proto_slowdns;;
-        15) herramienta_puertos;; 16) herramienta_speed;;
-        17) herramienta_fail2ban;; 18) herramienta_bot;;
-        19) herramienta_banner;;
-        20) herramienta_actualizar;; 21) herramienta_desinstalar;;
+        14) proto_udp;;           15) proto_dns;;
+        16) proto_slowdns;;
+        17) herramienta_puertos;; 18) herramienta_speed;;
+        19) herramienta_fail2ban;; 20) herramienta_bot;;
+        21) herramienta_banner;;
+        22) herramienta_actualizar;; 23) herramienta_desinstalar;;
         0) exit 0;;
     esac
 done
