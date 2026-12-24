@@ -1074,7 +1074,7 @@ func (s *servidor) accionSSH(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		vence := venceEn(dias)
-		if _, err := s.cfg.run("useradd", "-m", "-s", "/bin/false", "-e", vence, usuario); err != nil {
+		if _, err := s.cfg.run("useradd", "-M", "-s", "/bin/false", "-e", vence, usuario); err != nil {
 			fallo(errors.New("no se pudo crear (quizas ya existe en el sistema)"))
 			return
 		}
