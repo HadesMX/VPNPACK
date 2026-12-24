@@ -26,8 +26,9 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   OpenSSH, SSL/TLS+Nginx (SNI libre), WebSocket (detras de Nginx por ruta
   propia con token secreto, compatible X CLOUD), V2Ray/Xray (VMess y VLESS,
   entrega el enlace), MEEKTLS (POST dentro de TLS detras de Nginx, ruta
-  `/meektls` con token secreto, SNI y Host libres) y SlowDNS (pendiente de
-  dominio con registro NS).
+  `/meektls` con token secreto, SNI y Host libres), XTCP (TCP crudo propio,
+  sin SNI/Host/payload, solo contrasena, directo en el puerto 8445 sin
+  Nginx) y SlowDNS (pendiente de dominio con registro NS).
 - **Herramientas**: puertos/firewall, prueba de velocidad, fail2ban,
   script desde el repo y desinstalar el panel (no borra protocolos
   ni usuarios).
@@ -51,6 +52,17 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   libres (cualquier IP o dominio, tambien Cloudflare). Unica salvedad:
   si SSL+Nginx comparte el 443, el `ssl_preread` manda el SNI del dominio
   de V2Ray a Nginx y cualquier otro SNI a SSH por SSL.
+- `vpnpack/tcp` — binario Go estatico del servidor XTCP (TCP crudo propio)
+  (fuente `vpnpack/tcp.go`, solo stdlib; escucha directo en el puerto
+  publico, defecto 8445, sin Nginx; contrasena en `/etc/vpnpack/tcp.pass`
+  con permisos 600, generada si no existe y nunca en el repo; limites
+  por IP/global y de flujos). Sin SNI, sin Host y sin payload: saludo
+  con prueba HMAC de la contrasena (si no coincide, cierre en silencio)
+  y tramas AES-256-GCM multiplexadas. El nombre visible es XTCP y se cambia en la
+  variable `TCP_NOMBRE` de `vpnpack/vpnpack` (y la constante
+  `nombreProtocolo` de `tcp.go`); las cadenas del contrato con la app
+  no cambian con el nombre. En la app es un modo con campos
+  servidor/puerto/contrasena.
 - `vpnpack/limitar.sh` — limitador de conexiones/vencimientos.
 - Datos en el VPS: `/etc/vpnpack/` (usuarios.db, certificados, clientes).
 

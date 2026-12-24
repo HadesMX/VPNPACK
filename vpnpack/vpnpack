@@ -25,6 +25,14 @@ MEEK_TOKEN="$CONF/meek.token"
 MEEKTLS_PEM="$CONF/meektls.pem"
 MEEKTLS_SITIO="/etc/nginx/sites-available/vpnpack-meektls"
 MEEKTLS_ACTIVO_SITIO="/etc/nginx/sites-enabled/vpnpack-meektls"
+# XTCP (TCP crudo propio): sin SNI/Host/payload, solo contrasena.
+# Escucha directo en su puerto publico (defecto 8445), sin Nginx.
+# Nombre visible facil de cambiar: TCP_NOMBRE (el binario, el
+# servicio y los archivos internos siguen llamandose tcp).
+TCP_NOMBRE="XTCP"
+TCP_CONF="$CONF/tcp.conf"
+TCP_PASS="$CONF/tcp.pass"
+TCP_PUERTO_DEFECTO=8445
 REPO_URL="https://raw.githubusercontent.com/HadesMX/VPNPACK/main"  
 VERSION="1.0"
 
@@ -157,6 +165,18 @@ celda_meektls() {
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "MEEKTLS" "$texto_puerto"
 }
 
+# XTCP escucha directo en su puerto publico (sin Nginx): ON si
+# su servicio esta activo; puerto = el guardado.
+celda_tcp() {
+    local puerto="" estado="OFF" color="$R" texto_puerto="—"
+    puerto=$(tcp_puerto 2>/dev/null)
+    case "$puerto" in ''|*[!0-9]*) puerto="$TCP_PUERTO_DEFECTO" ;; esac
+    if systemctl is-active --quiet vpnpack-tcp 2>/dev/null; then
+        estado="ON"; color="$V"; texto_puerto=":$puerto"
+    fi
+    printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "$TCP_NOMBRE" "$texto_puerto"
+}
+
 estado() {
     printf " ${V}ESTADO AHORA${N}\n"
     celda_servicio "OpenSSH" "ssh" "sshd" "22"
@@ -164,7 +184,8 @@ estado() {
     celda_ws
     celda_v2ray; echo
     celda_meektls
-    celda_servicio "SlowDNS" "" "dnstt" "53"; echo
+    celda_tcp; echo
+    celda_servicio "SlowDNS" "" "dnstt" "53"
     celda_servicio "Fail2ban" "fail2ban" "fail2ban" ""; echo
 }
 
@@ -1786,6 +1807,282 @@ proto_meektls() {
     done
 }
 
+# ---------------- XTCP (TCP crudo propio) ----------------
+# Protocolo propio sin SNI, sin Host y sin payload: saludo con
+# prueba HMAC de la contrasena (si no coincide, cierre en
+# silencio) y tramas AES-256-GCM multiplexadas. El binario Go
+# escucha DIRECTO en el puerto publico (defecto 8445), sin
+# Nginx de por medio. La contrasena vive en $TCP_PASS (600,
+# fuera del repo; se genera si no existe) y el servidor la lee
+# en cada saludo. Registro guardado: $TCP_CONF -> "puerto activo"
+tcp_conf() {
+    local puerto="" activo=""
+    if [ -f "$TCP_CONF" ]; then
+        read -r puerto activo < "$TCP_CONF" 2>/dev/null
+    fi
+    case "$puerto" in ''|*[!0-9]*) puerto="$TCP_PUERTO_DEFECTO" ;; esac
+    case "$activo" in 1) ;; *) activo=0 ;; esac
+    echo "$puerto $activo"
+}
+
+tcp_activo() {
+    local puerto activo
+    read -r puerto activo <<EOF
+$(tcp_conf)
+EOF
+    [ "$activo" = "1" ]
+}
+
+tcp_puerto() {
+    local puerto activo
+    read -r puerto activo <<EOF
+$(tcp_conf)
+EOF
+    echo "$puerto"
+}
+
+tcp_generar_pass() {
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 16
+    else
+        head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'
+        echo
+    fi
+}
+
+tcp_pass_asegurar() {
+    mkdir -p "$CONF"
+    if [ ! -s "$TCP_PASS" ]; then
+        tcp_generar_pass > "$TCP_PASS"
+    fi
+    chmod 600 "$TCP_PASS"
+}
+
+# Pregunta el puerto hasta que sea valido y este libre (o lo
+# escuche el propio servicio TCP). Imprime el puerto elegido;
+# avisos y prompt van a stderr.
+tcp_elegir_puerto() { # defecto
+    local defecto="$1" puerto ocupantes
+    while true; do
+        puerto=$(preguntar_puerto "$defecto")
+        case "$puerto" in ''|*[!0-9]*)
+            echo -e "${R}Puerto invalido.${N}" >&2; continue ;;
+        esac
+        if [ "$puerto" -lt 1 ] || [ "$puerto" -gt 65535 ] \
+           || [ "$puerto" = "22" ]; then
+            echo -e "${R}Ese puerto no sirve.${N}" >&2
+            defecto="$puerto"; continue
+        fi
+        ocupantes=$(puerto_ocupantes "$puerto")
+        if [ -n "$ocupantes" ] \
+           && echo "$ocupantes" | grep -qvE 'vpnpack-tcp'; then
+            echo -e "${A}El puerto $puerto lo usa otro servicio; elige otro.${N}" >&2
+            defecto="$puerto"; continue
+        fi
+        echo "$puerto"
+        return 0
+    done
+}
+
+# Datos para configurar la app (solo se muestran en pantalla del
+# servidor; la contrasena no sale de aqui ni va al repo).
+tcp_mostrar_datos() {
+    local pass
+    tcp_pass_asegurar
+    pass=$(cat "$TCP_PASS")
+    echo
+    echo -e "${B}Datos para la app ($TCP_NOMBRE):${N}"
+    if tcp_activo; then
+        echo "Estado: activado"
+    else
+        echo "Estado: desactivado (usa Instalar/activar)"
+    fi
+    echo "Servidor: $(ip_publica)  Puerto: $(tcp_puerto)"
+    echo "Contrasena: $pass"
+    echo "Sin SNI, sin Host y sin payload: solo servidor, puerto"
+    echo "y contrasena. La contrasena es secreta, no la compartas."
+}
+
+tcp_respaldo_guardar() { # directorio
+    mkdir -p "$1"
+    [ -f "$TCP_CONF" ] && cp -a "$TCP_CONF" "$1/tcpconf"
+    [ -f /etc/systemd/system/vpnpack-tcp.service ] \
+        && cp -a /etc/systemd/system/vpnpack-tcp.service "$1/tcpservice"
+    return 0
+}
+
+tcp_respaldo_restaurar() { # directorio
+    if [ -f "$1/tcpconf" ]; then cp -a "$1/tcpconf" "$TCP_CONF"; else rm -f "$TCP_CONF"; fi
+    if [ -f "$1/tcpservice" ]; then
+        cp -a "$1/tcpservice" /etc/systemd/system/vpnpack-tcp.service
+    else
+        rm -f /etc/systemd/system/vpnpack-tcp.service
+    fi
+}
+
+# Revierte archivos y servicio. Usa TCP_ESTABA (1/0) del llamador.
+tcp_revertir() { # directorio_respaldo
+    tcp_respaldo_restaurar "$1"
+    systemctl daemon-reload 2>/dev/null
+    if [ "${TCP_ESTABA:-0}" = "1" ]; then
+        systemctl restart vpnpack-tcp 2>/dev/null
+    else
+        systemctl stop vpnpack-tcp 2>/dev/null
+    fi
+}
+
+tcp_instalar() { # [puerto] sin preguntar si viene dado
+    local puerto0 activo0 puerto respaldo
+    read -r puerto0 activo0 <<EOF
+$(tcp_conf)
+EOF
+    if [ -z "$1" ]; then
+        echo -e "${B}$TCP_NOMBRE${N} (TCP crudo propio, sin SNI, sin Host, sin payload)"
+        echo "Escucha directo en el puerto publico, sin Nginx."
+        echo "Solo pide contrasena: si no coincide, cierra en silencio."
+        echo
+        puerto=$(tcp_elegir_puerto "$puerto0")
+    else
+        puerto="$1"
+    fi
+    if [ ! -x "$BASE/tcp" ]; then
+        echo -e "${R}Falta $BASE/tcp (binario Go); actualiza el script.${N}"
+        pausa; return
+    fi
+
+    mkdir -p "$CONF"
+    tcp_pass_asegurar
+
+    respaldo=$(mktemp -d)
+    tcp_respaldo_guardar "$respaldo"
+    TCP_ESTABA=0
+    systemctl is-active --quiet vpnpack-tcp 2>/dev/null && TCP_ESTABA=1
+
+    echo "$puerto 1" > "$TCP_CONF"
+    cp "$BASE/tcp" /usr/local/bin/vpnpack-tcp
+    chmod +x /usr/local/bin/vpnpack-tcp
+    cat > /etc/systemd/system/vpnpack-tcp.service <<EOF
+[Unit]
+Description=$TCP_NOMBRE (TCP crudo propio, sin SNI/Host/payload, solo contrasena)
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/vpnpack-tcp --port $puerto --pass-file $TCP_PASS --max-global 128 --max-ip 16 --max-streams 64 --pad 1
+Restart=always
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable vpnpack-tcp >/dev/null 2>&1
+    systemctl restart vpnpack-tcp
+    sleep 1
+    if ! systemctl is-active --quiet vpnpack-tcp \
+       || [ -z "$(puerto_ocupantes "$puerto")" ]; then
+        echo -e "${R}El servidor $TCP_NOMBRE no arranco; revirtiendo.${N}"
+        tcp_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    abrir_puerto "$puerto/tcp"
+    rm -rf "$respaldo"
+    echo -e "${V}Listo: $TCP_NOMBRE directo en el puerto $puerto (sin Nginx)${N}"
+    echo "Abre tambien el puerto $puerto/tcp en el firewall de tu"
+    echo "proveedor (AWS, etc.) si lo tiene cerrado."
+    tcp_mostrar_datos
+    pausa
+}
+
+tcp_desactivar() {
+    local puerto activo respaldo
+    read -r puerto activo <<EOF
+$(tcp_conf)
+EOF
+    if [ "$activo" != "1" ] \
+       && ! systemctl is-active --quiet vpnpack-tcp 2>/dev/null; then
+        echo -e "${A}$TCP_NOMBRE ya esta desactivado.${N}"; pausa; return
+    fi
+    respaldo=$(mktemp -d)
+    tcp_respaldo_guardar "$respaldo"
+    echo "$puerto 0" > "$TCP_CONF"
+    systemctl disable --now vpnpack-tcp 2>/dev/null
+    rm -rf "$respaldo"
+    echo -e "${A}$TCP_NOMBRE desactivado (puerto, contrasena y config guardados).${N}"
+    pausa
+}
+
+tcp_cambiar_puerto() {
+    local puerto
+    puerto=$(tcp_elegir_puerto "$(tcp_puerto)")
+    if tcp_activo; then
+        tcp_instalar "$puerto"
+    else
+        mkdir -p "$CONF"
+        echo "$puerto 0" > "$TCP_CONF"
+        echo -e "${V}Puerto $puerto guardado; se aplica al activar $TCP_NOMBRE.${N}"
+        pausa
+    fi
+}
+
+tcp_cambiar_pass() {
+    local nueva confirma
+    echo "Nueva contrasena de $TCP_NOMBRE (vacia = generar una aleatoria)."
+    read -rsp "Contrasena: " nueva; echo
+    if [ -n "$nueva" ]; then
+        read -rsp "Repite la contrasena: " confirma; echo
+        if [ "$nueva" != "$confirma" ]; then
+            echo -e "${R}No coinciden; contrasena sin cambios.${N}"
+            pausa; return
+        fi
+    else
+        nueva=$(tcp_generar_pass)
+    fi
+    mkdir -p "$CONF"
+    printf '%s\n' "$nueva" > "$TCP_PASS.tmp"
+    chmod 600 "$TCP_PASS.tmp"
+    mv "$TCP_PASS.tmp" "$TCP_PASS"
+    chmod 600 "$TCP_PASS"
+    # El servidor lee la contrasena en cada saludo; reiniciar es
+    # solo para cortar las sesiones ya abiertas con la anterior.
+    if systemctl is-active --quiet vpnpack-tcp 2>/dev/null; then
+        systemctl restart vpnpack-tcp
+    fi
+    echo -e "${V}Contrasena cambiada.${N}"
+    tcp_mostrar_datos
+    pausa
+}
+
+proto_tcp() {
+    local op
+    while true; do
+        encabezado
+        printf " ${V}%s${N}  ${G}puerto :%s · directo, sin Nginx${N}\n" \
+            "$TCP_NOMBRE" "$(tcp_puerto)"
+        echo "$TCP_NOMBRE: TCP crudo propio, sin SNI, sin Host y sin payload."
+        echo "Solo servidor, puerto y contrasena en la app."
+        if tcp_activo; then
+            echo "Estado: activado en el puerto $(tcp_puerto)."
+        else
+            echo "Estado: desactivado."
+        fi
+        echo
+        opciones 1 "Instalar/activar"    2 "Desactivar"
+        opciones 3 "Cambiar puerto"      4 "Cambiar contraseña"
+        opciones 5 "Ver datos"           0 "Volver"
+        echo
+        read -rp "► Elige una opción: " op
+        case "$op" in
+            1) tcp_instalar ;;
+            2) tcp_desactivar ;;
+            3) tcp_cambiar_puerto ;;
+            4) tcp_cambiar_pass ;;
+            5) tcp_mostrar_datos; pausa ;;
+            0) return ;;
+        esac
+    done
+}
+
 # ---------------- V2Ray/Xray detras de Nginx ----------------
 # Compatible con la app X CLOUD: VMess/VLESS por WebSocket.
 # Xray escucha SOLO en 127.0.0.1 (puertos internos) y Nginx es la
@@ -2379,12 +2676,14 @@ menu_protocolos() {
     while true; do
         encabezado; estado
         echo " 1) OpenSSH        2) SSL+Nginx     3) WebSocket"
-        echo " 4) V2Ray/Xray     5) MEEKTLS       6) SlowDNS"
+        echo " 4) V2Ray/Xray     5) MEEKTLS       6) $TCP_NOMBRE"
+        echo " 7) SlowDNS"
         echo " 0) Volver"
         read -rp "Opcion: " op
         case "$op" in
             1) proto_openssh;; 2) proto_stunnel;; 3) proto_ws;;
-            4) proto_xray;; 5) proto_meektls;; 6) proto_slowdns;;
+            4) proto_xray;; 5) proto_meektls;; 6) proto_tcp;;
+            7) proto_slowdns;;
             0) return;;
         esac
     done
@@ -2536,11 +2835,13 @@ herramienta_actualizar() {
     echo "Descargando actualizacion desde $REPO_URL"
     if curl -fsSL "$REPO_URL/vpnpack/vpnpack" -o /tmp/vpnpack.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/wsproxy" -o /tmp/wsproxy.nuevo \
-       && curl -fsSL "$REPO_URL/vpnpack/meek" -o /tmp/meek.nuevo; then
+       && curl -fsSL "$REPO_URL/vpnpack/meek" -o /tmp/meek.nuevo \
+       && curl -fsSL "$REPO_URL/vpnpack/tcp" -o /tmp/tcp.nuevo; then
         install -m 755 /tmp/vpnpack.nuevo "/usr/local/bin/$COMANDO"
         mkdir -p "$BASE"
         install -m 755 /tmp/wsproxy.nuevo "$BASE/wsproxy"
         install -m 755 /tmp/meek.nuevo "$BASE/meek"
+        install -m 755 /tmp/tcp.nuevo "$BASE/tcp"
         if [ -e /usr/local/bin/vpnpack-wsproxy ]; then
             install -m 755 /tmp/wsproxy.nuevo /usr/local/bin/vpnpack-wsproxy
             systemctl is-active --quiet vpnpack-ws 2>/dev/null \
@@ -2550,6 +2851,11 @@ herramienta_actualizar() {
             install -m 755 /tmp/meek.nuevo /usr/local/bin/vpnpack-meektls
             systemctl is-active --quiet vpnpack-meektls 2>/dev/null \
                 && systemctl restart vpnpack-meektls
+        fi
+        if [ -e /usr/local/bin/vpnpack-tcp ]; then
+            install -m 755 /tmp/tcp.nuevo /usr/local/bin/vpnpack-tcp
+            systemctl is-active --quiet vpnpack-tcp 2>/dev/null \
+                && systemctl restart vpnpack-tcp
         fi
         echo -e "${V}Actualizado. Vuelve a entrar con $COMANDO${N}"
     else
@@ -2561,10 +2867,10 @@ herramienta_actualizar() {
 herramienta_desinstalar() {
     local r; read -rp "Quitar $MARCA? No borra protocolos ni usuarios. (s/n): " r
     [ "$r" = "s" ] || return
-    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls 2>/dev/null
+    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-tcp 2>/dev/null
     rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO" "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
     nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
-    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls
+    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-tcp
     rm -f /etc/systemd/system/vpnpack-*.service /etc/systemd/system/vpnpack-*.timer
     systemctl daemon-reload
     echo -e "${V}Panel desinstalado. Datos en $CONF y $BASE quedan como respaldo.${N}"
@@ -2620,15 +2926,16 @@ menu_principal() {
     seccion "PROTOCOLOS"
     opciones 8  "OpenSSH"               9  "SSL/TLS+Nginx"
     opciones 10 "WebSocket"             11 "V2Ray/Xray"
-    opciones 12 "MEEKTLS"               13 "SlowDNS"
+    opciones 12 "MEEKTLS"               13 "$TCP_NOMBRE"
+    opciones 14 "SlowDNS"
 
     seccion "HERRAMIENTAS"
-    opciones 14 "Puertos / firewall"    15 "Prueba de velocidad"
-    opciones 16 "Fail2ban"              17 "Bot de Telegram"
-    opciones 18 "Banner SSH"
+    opciones 15 "Puertos / firewall"    16 "Prueba de velocidad"
+    opciones 17 "Fail2ban"              18 "Bot de Telegram"
+    opciones 19 "Banner SSH"
 
     seccion "SISTEMA"
-    opciones 19 "Actualizar script"     20 "Desinstalar panel"
+    opciones 20 "Actualizar script"     21 "Desinstalar panel"
     opciones 0  "Salir"
     echo
 }
@@ -2643,11 +2950,12 @@ while true; do
         7) activar_limitador;;
         8) proto_openssh;;        9) proto_stunnel;;
         10) proto_ws;;            11) proto_xray;;
-        12) proto_meektls;;       13) proto_slowdns;;
-        14) herramienta_puertos;; 15) herramienta_speed;;
-        16) herramienta_fail2ban;; 17) herramienta_bot;;
-        18) herramienta_banner;;
-        19) herramienta_actualizar;; 20) herramienta_desinstalar;;
+        12) proto_meektls;;       13) proto_tcp;;
+        14) proto_slowdns;;
+        15) herramienta_puertos;; 16) herramienta_speed;;
+        17) herramienta_fail2ban;; 18) herramienta_bot;;
+        19) herramienta_banner;;
+        20) herramienta_actualizar;; 21) herramienta_desinstalar;;
         0) exit 0;;
     esac
 done
