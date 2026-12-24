@@ -143,6 +143,17 @@ for nombre in $BINARIOS; do
 done
 
 install -m 755 "$BASE/vpnpack" /usr/local/bin/vpnpack
+# Imagenes cloud (AWS) apagan la clave SSH: la app la necesita.
+if [ -d /etc/ssh ]; then
+    mkdir -p /etc/ssh/sshd_config.d
+    printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication yes\n' \
+        > /etc/ssh/sshd_config.d/00-vpnpack-password.conf
+    if sshd -t 2>/dev/null; then
+        systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null
+    else
+        rm -f /etc/ssh/sshd_config.d/00-vpnpack-password.conf
+    fi
+fi
 touch /etc/vpnpack/usuarios.db /etc/vpnpack/xless.db /etc/vpnpack/wgws-peers.db
 chmod 600 /etc/vpnpack/xless.db /etc/vpnpack/wgws-peers.db
 
