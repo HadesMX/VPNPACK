@@ -112,6 +112,23 @@ pausa() {
     read -rp "Enter para seguir..." _
 }
 
+# Las imagenes cloud (AWS) traen PasswordAuthentication no y la
+# app entra con usuario/clave: se asegura en un archivo 00- para
+# ganar al 50-cloud-init.conf (sshd usa el primer valor).
+asegurar_password_ssh() {
+    local f=/etc/ssh/sshd_config.d/00-vpnpack-password.conf
+    [ -d /etc/ssh ] || return 0
+    if ! grep -qs '^PasswordAuthentication yes' "$f" 2>/dev/null; then
+        mkdir -p /etc/ssh/sshd_config.d
+        printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication yes\n' > "$f"
+        if sshd -t 2>/dev/null; then
+            systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null
+        else
+            rm -f "$f"
+        fi
+    fi
+}
+
 # Valida la config de Nginx mostrando el error real si falla
 # (antes todo iba a /dev/null y solo se veia "no valida").
 # La salida de nginx -t trae rutas/dominios, nunca tokens.
@@ -7891,6 +7908,8 @@ accion_puertos_validos() { # lista "8080,90"
     done
     return 0
 }
+
+asegurar_password_ssh
 
 if [ "${1:-}" = "--accion" ]; then
     export VPNPACK_SIN_PAUSA=1
