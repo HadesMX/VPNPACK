@@ -175,6 +175,29 @@ ip_publica() {
 puerto_de() { ss -tulnp 2>/dev/null | grep -iE "$1" | grep -oE ':[0-9]+' | head -1 | tr -d :; }
 preguntar_puerto() { local d="$1" p; read -rp "Puerto [$d]: " p; echo "${p:-$d}"; }
 abrir_puerto() { command -v ufw >/dev/null && ufw allow "$1" >/dev/null 2>&1; return 0; }
+# Tras systemctl restart el servicio puede tardar un instante en
+# quedar active y abrir su puerto: comprobar al instante dio por
+# muerto un WebSocket que si escuchaba y el instalador revirtio.
+# Espera hasta ~5 s reintentando unidad y puertos dados.
+esperar_servicio() { # unidad [tcp:puerto|udp:puerto ...]
+    local unidad="$1"; shift
+    local i spec ok
+    for i in $(seq 1 25); do
+        ok=1
+        systemctl is-active --quiet "$unidad" 2>/dev/null || ok=0
+        if [ "$ok" = "1" ]; then
+            for spec in "$@"; do
+                case "$spec" in
+                    udp:*) [ -n "$(puerto_ocupantes_udp "${spec#udp:}")" ] || ok=0 ;;
+                    *)     [ -n "$(puerto_ocupantes "${spec#tcp:}")" ] || ok=0 ;;
+                esac
+            done
+        fi
+        [ "$ok" = "1" ] && return 0
+        sleep 0.2
+    done
+    return 1
+}
 instalar_paquetes() { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"; }
 
 tiempo_activo() {
@@ -554,7 +577,7 @@ proto_openssh() {
     local op p; op=$(servicio_menu)
     case "$op" in
         1) instalar_paquetes openssh-server
-           if systemctl enable --now ssh && systemctl is-active --quiet ssh; then
+           if systemctl enable --now ssh && esperar_servicio ssh; then
                echo -e "${V}OpenSSH activo.${N}"
            else
                echo -e "${R}OpenSSH no arranco; revisa: systemctl status ssh${N}"
@@ -578,7 +601,7 @@ proto_openssh() {
                echo "Port $p" > /etc/ssh/sshd_config.d/10-vpnpack-puerto.conf
                if sshd -t 2>/tmp/vpnpack-sshd.err; then
                    abrir_puerto "$p/tcp"
-                   if systemctl restart ssh && systemctl is-active --quiet ssh; then
+                   if systemctl restart ssh && esperar_servicio ssh "tcp:$p"; then
                        rm -f /etc/ssh/sshd_config.d/10-vpnpack-puerto.conf.bak
                        echo -e "${V}OpenSSH en puerto $p (reconecta por ese puerto)${N}"
                        echo -e "${A}Ojo: SSL/WebSocket siguen apuntando al destino SSH que tengan guardado.${N}"
@@ -909,8 +932,7 @@ EOF
 
     systemctl enable stunnel4 >/dev/null 2>&1
     systemctl restart stunnel4
-    if ! systemctl is-active --quiet stunnel4 \
-       || [ -z "$(puerto_ocupantes "$interno")" ]; then
+    if ! esperar_servicio stunnel4 "tcp:$interno"; then
         echo -e "${R}stunnel no arranco; revirtiendo.${N}"
         ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -921,8 +943,7 @@ EOF
     else
         systemctl start nginx
     fi
-    if ! systemctl is-active --quiet nginx \
-       || [ -z "$(puerto_ocupantes "$p")" ]; then
+    if ! esperar_servicio nginx "tcp:$p"; then
         echo -e "${R}Nginx no quedo escuchando en $p; revirtiendo.${N}"
         ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -1474,8 +1495,7 @@ EOF
     systemctl daemon-reload
     systemctl enable vpnpack-ws >/dev/null 2>&1
     systemctl restart vpnpack-ws
-    if ! systemctl is-active --quiet vpnpack-ws \
-       || [ -z "$(puerto_ocupantes "$interno")" ]; then
+    if ! esperar_servicio vpnpack-ws "tcp:$interno"; then
         echo -e "${R}El proxy WebSocket no arranco; revirtiendo.${N}"
         ws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -1485,7 +1505,7 @@ EOF
     else
         systemctl start nginx
     fi
-    if ! systemctl is-active --quiet nginx; then
+    if ! esperar_servicio nginx; then
         echo -e "${R}Nginx no arranco; revirtiendo.${N}"
         ws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -2096,8 +2116,7 @@ EOF
     systemctl daemon-reload
     systemctl enable vpnpack-meektls >/dev/null 2>&1
     systemctl restart vpnpack-meektls
-    if ! systemctl is-active --quiet vpnpack-meektls \
-       || [ -z "$(puerto_ocupantes "$interno")" ]; then
+    if ! esperar_servicio vpnpack-meektls "tcp:$interno"; then
         echo -e "${R}El servidor MEEKTLS no arranco; revirtiendo.${N}"
         meektls_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -2107,7 +2126,7 @@ EOF
     else
         systemctl start nginx
     fi
-    if ! systemctl is-active --quiet nginx; then
+    if ! esperar_servicio nginx; then
         echo -e "${R}Nginx no arranco; revirtiendo.${N}"
         meektls_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -2818,8 +2837,7 @@ EOF
     systemctl daemon-reload
     systemctl enable vpnpack-h2 >/dev/null 2>&1
     systemctl restart vpnpack-h2
-    if ! systemctl is-active --quiet vpnpack-h2 \
-       || [ -z "$(puerto_ocupantes "$interno")" ]; then
+    if ! esperar_servicio vpnpack-h2 "tcp:$interno"; then
         echo -e "${R}El servidor XH2 no arranco; revirtiendo.${N}"
         xh2_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -2829,7 +2847,7 @@ EOF
     else
         systemctl start nginx
     fi
-    if ! systemctl is-active --quiet nginx; then
+    if ! esperar_servicio nginx; then
         echo -e "${R}Nginx no arranco; revirtiendo.${N}"
         xh2_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -3635,10 +3653,9 @@ EOF
     systemctl daemon-reload
     systemctl enable vpnpack-xless >/dev/null 2>&1
     systemctl restart vpnpack-xless
-    sleep 1
-    if ! systemctl is-active --quiet vpnpack-xless \
-       || [ -z "$(puerto_ocupantes "$interno")" ] \
-       || { [ "$tls" -gt 0 ] && [ -z "$(puerto_ocupantes "$tls")" ]; }; then
+    local specs_xless=("tcp:$interno")
+    [ "$tls" -gt 0 ] && specs_xless+=("tcp:$tls")
+    if ! esperar_servicio vpnpack-xless "${specs_xless[@]}"; then
         echo -e "${R}El servidor XLESS no arranco; revirtiendo.${N}"
         xless_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -3648,7 +3665,7 @@ EOF
     else
         systemctl start nginx
     fi
-    if ! systemctl is-active --quiet nginx; then
+    if ! esperar_servicio nginx; then
         echo -e "${R}Nginx no arranco; revirtiendo.${N}"
         xless_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -4674,17 +4691,21 @@ EOF
     systemctl daemon-reload
     systemctl enable "wg-quick@$WG_IFACE" >/dev/null 2>&1
     systemctl restart "wg-quick@$WG_IFACE"
-    sleep 1
-    if ! wgws_interfaz_arriba \
-       || [ "$(wg show "$WG_IFACE" listen-port 2>/dev/null)" != "$wg" ]; then
+    local wg_ok=0 wg_i
+    for wg_i in $(seq 1 25); do
+        if wgws_interfaz_arriba \
+           && [ "$(wg show "$WG_IFACE" listen-port 2>/dev/null)" = "$wg" ]; then
+            wg_ok=1; break
+        fi
+        sleep 0.2
+    done
+    if [ "$wg_ok" != "1" ]; then
         echo -e "${R}WireGuard no arranco (modulo del kernel?); revirtiendo.${N}"
         wgws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
     systemctl enable vpnpack-wgws >/dev/null 2>&1
     systemctl restart vpnpack-wgws
-    sleep 1
-    if ! systemctl is-active --quiet vpnpack-wgws \
-       || [ -z "$(puerto_ocupantes "$interno")" ]; then
+    if ! esperar_servicio vpnpack-wgws "tcp:$interno"; then
         echo -e "${R}El puente WireGuard WS no arranco; revirtiendo.${N}"
         wgws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -4694,7 +4715,7 @@ EOF
     else
         systemctl start nginx
     fi
-    if ! systemctl is-active --quiet nginx; then
+    if ! esperar_servicio nginx; then
         echo -e "${R}Nginx no arranco; revirtiendo.${N}"
         wgws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -4980,12 +5001,9 @@ EOF
     systemctl daemon-reload
     systemctl enable vpnpack-tcp >/dev/null 2>&1
     systemctl restart vpnpack-tcp
-    sleep 1
-    local falta=0 pp
-    for pp in ${puerto//,/ }; do
-        [ -z "$(puerto_ocupantes "$pp")" ] && falta=1
-    done
-    if ! systemctl is-active --quiet vpnpack-tcp || [ "$falta" = 1 ]; then
+    local pp specs_tcp=()
+    for pp in ${puerto//,/ }; do specs_tcp+=("tcp:$pp"); done
+    if ! esperar_servicio vpnpack-tcp "${specs_tcp[@]}"; then
         echo -e "${R}El servidor $TCP_NOMBRE no arranco; revirtiendo.${N}"
         tcp_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -5276,12 +5294,9 @@ EOF
     systemctl daemon-reload
     systemctl enable vpnpack-udp >/dev/null 2>&1
     systemctl restart vpnpack-udp
-    sleep 1
-    local falta=0 pp
-    for pp in ${puerto//,/ }; do
-        [ -z "$(puerto_ocupantes_udp "$pp")" ] && falta=1
-    done
-    if ! systemctl is-active --quiet vpnpack-udp || [ "$falta" = 1 ]; then
+    local pp specs_udp=()
+    for pp in ${puerto//,/ }; do specs_udp+=("udp:$pp"); done
+    if ! esperar_servicio vpnpack-udp "${specs_udp[@]}"; then
         echo -e "${R}El servidor $UDP_NOMBRE no arranco; revirtiendo.${N}"
         udp_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -5605,9 +5620,7 @@ EOF
     systemctl daemon-reload
     systemctl enable vpnpack-dns >/dev/null 2>&1
     systemctl restart vpnpack-dns
-    sleep 1
-    if ! systemctl is-active --quiet vpnpack-dns \
-       || [ -z "$(puerto_ocupantes_udp 53)" ]; then
+    if ! esperar_servicio vpnpack-dns "udp:53"; then
         echo -e "${R}El servidor $DNS_NOMBRE no arranco; revirtiendo.${N}"
         dns_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -6105,7 +6118,7 @@ EOF
     [ -f "$XRAY_CONF" ] && respaldo_xray=$(cat "$XRAY_CONF")
     mv "$XRAY_CONF.tmp" "$XRAY_CONF"
     if xray_instalado && systemctl is-active --quiet xray 2>/dev/null; then
-        if ! systemctl restart xray; then
+        if ! systemctl restart xray || ! esperar_servicio xray; then
             echo -e "${R}Xray no reinicio; revirtiendo a la config anterior.${N}"
             if [ -n "$respaldo_xray" ]; then
                 printf '%s\n' "$respaldo_xray" > "$XRAY_CONF"
@@ -6480,10 +6493,12 @@ EOF
     if hysteria_activo; then abrir_puerto "$(hysteria_puerto)/udp"; fi
     systemctl daemon-reload
     systemctl enable --now xray; systemctl restart xray
+    esperar_servicio xray || echo -e "${A}Ojo: Xray no quedo activo; revisa: systemctl status xray${N}"
     systemctl enable --now nginx
     if ! systemctl reload nginx; then
         systemctl restart nginx
     fi
+    esperar_servicio nginx "tcp:$puerto" || echo -e "${A}Ojo: Nginx no quedo escuchando en $puerto; revisa: systemctl status nginx${N}"
     # Primera instalacion sin usuarios: uno VLESS para no dejarlo vacio.
     if [ ! -s "$DBV" ]; then
         local uuid vence
@@ -6820,6 +6835,7 @@ maxretry = 5
 bantime = 3600
 EOF
     systemctl enable --now fail2ban; systemctl restart fail2ban
+    esperar_servicio fail2ban
     fail2ban-client status sshd 2>/dev/null
     pausa
 }
@@ -7067,9 +7083,7 @@ EOF
     systemctl daemon-reload
     systemctl enable vpnpack-checkuser >/dev/null 2>&1
     systemctl restart vpnpack-checkuser
-    sleep 1
-    if ! systemctl is-active --quiet vpnpack-checkuser \
-       || [ -z "$(puerto_ocupantes "$CHECKUSER_PUERTO")" ]; then
+    if ! esperar_servicio vpnpack-checkuser "tcp:$CHECKUSER_PUERTO"; then
         echo -e "${R}CheckUser no arranco; revirtiendo.${N}"
         checkuser_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -7405,9 +7419,7 @@ EOF
     systemctl daemon-reload
     systemctl enable vpnpack-web >/dev/null 2>&1
     systemctl restart vpnpack-web
-    sleep 1
-    if ! systemctl is-active --quiet vpnpack-web \
-       || [ -z "$(puerto_ocupantes "$puerto")" ]; then
+    if ! esperar_servicio vpnpack-web "tcp:$puerto"; then
         echo -e "${R}El panel web no arranco; revirtiendo.${N}"
         web_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return 1
     fi
@@ -7449,7 +7461,7 @@ web_cambiar_clave() {
         pausa; return 1
     fi
     if systemctl is-active --quiet vpnpack-web 2>/dev/null; then
-        if systemctl restart vpnpack-web; then
+        if systemctl restart vpnpack-web && esperar_servicio vpnpack-web; then
             echo "Panel web reiniciado: sesiones anteriores cortadas."
         else
             echo -e "${R}No se pudo reiniciar el panel web; revisa el servicio.${N}"
