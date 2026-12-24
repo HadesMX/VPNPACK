@@ -6100,23 +6100,23 @@ EOF
         fi
         inbounds="${inbounds},{\"tag\":\"hysteria-in\",\"port\":$hy_puerto,\"protocol\":\"hysteria\",\"settings\":{\"version\":2,\"users\":[$clientes_hy]},\"streamSettings\":{\"network\":\"hysteria\",\"security\":\"tls\",\"tlsSettings\":{\"alpn\":[\"h3\"],\"rejectUnknownSni\":false,\"certificates\":[{\"certificateFile\":\"$hy_cert\",\"keyFile\":\"$hy_clave\"}]},\"hysteriaSettings\":{\"version\":2}$hy_finalmask}}"
     fi
-    cat > "$XRAY_CONF.tmp" <<EOF
+    cat > "$XRAY_CONF.tmp.json" <<EOF
 {"log":{"loglevel":"warning"},
 "inbounds":[$inbounds],
 "outbounds":[{"protocol":"freedom"}]}
 EOF
     # Validar antes de aplicar; si no valida, se conserva la anterior.
     if xray_instalado; then
-        salida_xray=$(xray run -test -config "$XRAY_CONF.tmp" 2>&1)
+        salida_xray=$(xray run -test -config "$XRAY_CONF.tmp.json" 2>&1)
         if [ $? -ne 0 ]; then
             echo -e "${R}La config de Xray no valido; se conserva la anterior.${N}"
             echo "$salida_xray" | sed -E 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<uuid>/g; s/("password"[[:space:]]*:[[:space:]]*")[^"]*/\1<clave>/g' >&2
-            rm -f "$XRAY_CONF.tmp"
+            rm -f "$XRAY_CONF.tmp.json"
             return 1
         fi
     fi
     [ -f "$XRAY_CONF" ] && respaldo_xray=$(cat "$XRAY_CONF")
-    mv "$XRAY_CONF.tmp" "$XRAY_CONF"
+    mv "$XRAY_CONF.tmp.json" "$XRAY_CONF"
     if xray_instalado && systemctl is-active --quiet xray 2>/dev/null; then
         if ! systemctl restart xray || ! esperar_servicio xray; then
             echo -e "${R}Xray no reinicio; revirtiendo a la config anterior.${N}"

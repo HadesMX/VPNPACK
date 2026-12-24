@@ -144,7 +144,7 @@ func escribirAtomico(ruta, contenido string, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(ruta), 0o755); err != nil {
 		return err
 	}
-	tmp := ruta + ".tmp-web"
+	tmp := ruta + ".tmp-web.json"
 	if err := os.WriteFile(tmp, []byte(contenido), perm); err != nil {
 		return err
 	}
@@ -1320,7 +1320,7 @@ func (s *servidor) xrayRegenerar() error {
 	if err := os.MkdirAll(filepath.Dir(c.XrayConf), 0o755); err != nil {
 		return err
 	}
-	tmp := c.XrayConf + ".tmp-web"
+	tmp := c.XrayConf + ".tmp-web.json"
 	if err := os.WriteFile(tmp, append(confJSON, '\n'), 0o644); err != nil {
 		return err
 	}
