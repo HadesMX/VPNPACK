@@ -20,7 +20,7 @@ mkdir -p "$BASE" /etc/vpnpack
 # Si los archivos vienen junto al instalador (ZIP/local), se usan esos;
 # si no, se descargan del repo.
 DIR="$(cd "$(dirname "$0")" && pwd)"
-for f in vpnpack/vpnpack vpnpack/wsproxy vpnpack/limitar.sh; do
+for f in vpnpack/vpnpack vpnpack/wsproxy vpnpack/meek vpnpack/limitar.sh; do
     destino="$BASE/$(basename "$f")"
     if [ -f "$DIR/$f" ]; then
         cp "$DIR/$f" "$destino"
@@ -28,7 +28,7 @@ for f in vpnpack/vpnpack vpnpack/wsproxy vpnpack/limitar.sh; do
         curl -fsSL "$REPO_URL/$f" -o "$destino"
     fi
 done
-chmod +x "$BASE/vpnpack" "$BASE/wsproxy" "$BASE/limitar.sh"
+chmod +x "$BASE/vpnpack" "$BASE/wsproxy" "$BASE/meek" "$BASE/limitar.sh"
 install -m 755 "$BASE/vpnpack" /usr/local/bin/vpnpack
 touch /etc/vpnpack/usuarios.db
 

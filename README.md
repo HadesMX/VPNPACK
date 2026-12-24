@@ -25,7 +25,9 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
 - **Protocolos** (instalar/activar/desactivar/cambiar puerto, systemd):
   OpenSSH, SSL/TLS+Nginx (SNI libre), WebSocket (detras de Nginx por ruta
   propia con token secreto, compatible X CLOUD), V2Ray/Xray (VMess y VLESS,
-  entrega el enlace) y SlowDNS (pendiente de dominio con registro NS).
+  entrega el enlace), MEEKTLS (POST dentro de TLS detras de Nginx, ruta
+  `/meektls` con token secreto, SNI y Host libres) y SlowDNS (pendiente de
+  dominio con registro NS).
 - **Herramientas**: puertos/firewall, prueba de velocidad, fail2ban,
   script desde el repo y desinstalar el panel (no borra protocolos
   ni usuarios).
@@ -40,6 +42,15 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   En la app sera un modo WebSocket con campos
   servidor/puerto/ruta/token/SNI/Host, sin payload editable:
   el cliente manda el handshake el solo.
+- `vpnpack/meek` — binario Go estatico del servidor MEEKTLS
+  (fuente `vpnpack/meek.go`, solo stdlib; escucha solo 127.0.0.1:10004,
+  token en `/etc/vpnpack/meek.token`, sesiones con expiracion y limites
+  por IP/global). Tras Nginx por la ruta `/meektls`: con V2Ray+TLS va en
+  el sitio del dominio y si no en sitio TLS propio con certificado
+  autofirmado y `server_name _`, asi que el SNI y el Host de la app son
+  libres (cualquier IP o dominio, tambien Cloudflare). Unica salvedad:
+  si SSL+Nginx comparte el 443, el `ssl_preread` manda el SNI del dominio
+  de V2Ray a Nginx y cualquier otro SNI a SSH por SSL.
 - `vpnpack/limitar.sh` — limitador de conexiones/vencimientos.
 - Datos en el VPS: `/etc/vpnpack/` (usuarios.db, certificados, clientes).
 
