@@ -111,6 +111,45 @@ pausa() {
     [ "${VPNPACK_SIN_PAUSA:-0}" = "1" ] && return 0
     read -rp "Enter para seguir..." _
 }
+
+# Valida la config de Nginx mostrando el error real si falla
+# (antes todo iba a /dev/null y solo se veia "no valida").
+# La salida de nginx -t trae rutas/dominios, nunca tokens.
+nginx_validar() {
+    local salida
+    if ! command -v nginx >/dev/null 2>&1; then
+        echo -e "${R}Nginx no esta instalado.${N}" >&2
+        return 1
+    fi
+    if salida=$(nginx -t 2>&1); then
+        return 0
+    fi
+    echo -e "${R}Error de Nginx (nginx -t):${N}" >&2
+    echo "$salida" | grep -v 'syntax is ok' >&2
+    return 1
+}
+# En modo --accion (panel web) no hay quien elija otro puerto:
+# si el defecto choca, el bucle de prompts giraria hasta el
+# timeout con stdin vacio. Se aborta con el motivo.
+conflicto_puerto() {
+    [ "${VPNPACK_SIN_PAUSA:-0}" = "1" ] || return 0
+    echo -e "${R}Puerto en conflicto y desde el panel web no se puede elegir otro; desactiva el servicio que lo usa o cambia su puerto en terminal.${N}" >&2
+    return 1
+}
+# El sitio "default" de Ubuntu (listen 80 default_server,
+# server_name _) gana contra nuestros sitios en claro en el 80
+# y las rutas responden la pagina de bienvenida. Si es el de
+# serie (root /var/www/html), se retira el enlace.
+retirar_sitio_default_ubuntu() { # puerto
+    [ "$1" = "80" ] || return 0
+    local f=/etc/nginx/sites-enabled/default
+    [ -e "$f" ] || return 0
+    if grep -qs 'listen 80 default_server' "$f" \
+       && grep -qs '/var/www/html' "$f"; then
+        rm -f "$f"
+        echo "Sitio default de Ubuntu retirado (ocupaba el 80)."
+    fi
+}
 IP_CACHE=$(curl -4 -s --max-time 5 ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
 ip_publica() {
     [ -n "$IP_CACHE" ] || IP_CACHE=$(hostname -I | awk '{print $1}')
@@ -488,21 +527,59 @@ EOF
 }
 
 # ---------------- Protocolos ----------------
-servicio_menu() { # nombre servicio
-    echo "1) Instalar/activar  2) Desactivar  3) Cambiar puerto  0) Volver"
+servicio_menu() { # nombre servicio; menu a stderr: el llamador
+    # captura con $(...) y solo debe recibir la opcion elegida
+    echo "1) Instalar/activar  2) Desactivar  3) Cambiar puerto  0) Volver" >&2
     read -rp "Opcion: " op; echo "$op"
 }
 
 proto_openssh() {
     local op p; op=$(servicio_menu)
     case "$op" in
-        1) instalar_paquetes openssh-server; systemctl enable --now ssh ;;
+        1) instalar_paquetes openssh-server
+           if systemctl enable --now ssh && systemctl is-active --quiet ssh; then
+               echo -e "${V}OpenSSH activo.${N}"
+           else
+               echo -e "${R}OpenSSH no arranco; revisa: systemctl status ssh${N}"
+           fi ;;
         2) echo -e "${A}No desactivo OpenSSH: te quedarias fuera.${N}" ;;
         3) p=$(preguntar_puerto 22)
-           mkdir -p /etc/ssh/sshd_config.d
-           echo "Port $p" > /etc/ssh/sshd_config.d/vpnpack.conf
-           abrir_puerto "$p/tcp"; systemctl restart ssh
-           echo -e "${V}OpenSSH en puerto $p (reconecta por ese puerto)${N}" ;;
+           case "$p" in ''|*[!0-9]*)
+               echo -e "${R}Puerto invalido.${N}" ;;
+           *)
+           if [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+               echo -e "${R}Puerto fuera de rango.${N}"
+           elif [ -n "$(puerto_ocupantes "$p")" ] \
+                && puerto_ocupantes "$p" | grep -qvE 'sshd'; then
+               echo -e "${R}El puerto $p lo usa otro servicio.${N}"
+           else
+               mkdir -p /etc/ssh/sshd_config.d
+               # Archivo propio: el banner usa vpnpack.conf y se pisaban.
+               [ -f /etc/ssh/sshd_config.d/10-vpnpack-puerto.conf ] \
+                   && cp -a /etc/ssh/sshd_config.d/10-vpnpack-puerto.conf \
+                      /etc/ssh/sshd_config.d/10-vpnpack-puerto.conf.bak
+               echo "Port $p" > /etc/ssh/sshd_config.d/10-vpnpack-puerto.conf
+               if sshd -t 2>/tmp/vpnpack-sshd.err; then
+                   abrir_puerto "$p/tcp"
+                   if systemctl restart ssh && systemctl is-active --quiet ssh; then
+                       rm -f /etc/ssh/sshd_config.d/10-vpnpack-puerto.conf.bak
+                       echo -e "${V}OpenSSH en puerto $p (reconecta por ese puerto)${N}"
+                       echo -e "${A}Ojo: SSL/WebSocket siguen apuntando al destino SSH que tengan guardado.${N}"
+                   else
+                       echo -e "${R}ssh no reinicio; revisa: systemctl status ssh${N}"
+                   fi
+               else
+                   cat /tmp/vpnpack-sshd.err >&2
+                   if [ -f /etc/ssh/sshd_config.d/10-vpnpack-puerto.conf.bak ]; then
+                       mv /etc/ssh/sshd_config.d/10-vpnpack-puerto.conf.bak \
+                          /etc/ssh/sshd_config.d/10-vpnpack-puerto.conf
+                   else
+                       rm -f /etc/ssh/sshd_config.d/10-vpnpack-puerto.conf
+                   fi
+                   echo -e "${R}sshd -t no valida; sin cambios.${N}"
+               fi
+           fi ;;
+           esac ;;
     esac
     pausa
 }
@@ -575,7 +652,7 @@ EOF
             mapa="        $vd 127.0.0.1:$V2RAY_HTTPS_INTERNO;"
         fi
     fi
-    if ! grep -rqs 'ngx_stream' /etc/nginx/modules-enabled/ 2>/dev/null \
+    if ! grep -Rqs 'ngx_stream' /etc/nginx/modules-enabled/ 2>/dev/null \
        && [ -f /usr/lib/nginx/modules/ngx_stream_module.so ]; then
         carga="load_module /usr/lib/nginx/modules/ngx_stream_module.so;"
     fi
@@ -695,7 +772,7 @@ ssl_revertir() { # directorio_respaldo
         systemctl stop stunnel4 2>/dev/null
     fi
     if [ "${SSL_NGINX_ESTABA:-0}" = "1" ]; then
-        nginx -t >/dev/null 2>&1 && { systemctl reload nginx 2>/dev/null \
+        nginx_validar && { systemctl reload nginx 2>/dev/null \
             || systemctl restart nginx 2>/dev/null; }
     else
         systemctl stop nginx 2>/dev/null
@@ -729,14 +806,14 @@ EOF
             read -r vp vd vt < "$NGINXV" 2>/dev/null
             if [ "$vt" != "1" ] && [ "$vp" = "$p" ]; then
                 echo -e "${A}El puerto $p lo usa V2Ray sin TLS; elige otro.${N}"
-                defecto="$p"; continue
+                defecto="$p"; conflicto_puerto || return; continue
             fi
         fi
         ocupantes=$(puerto_ocupantes "$p")
         if [ -n "$ocupantes" ] \
            && echo "$ocupantes" | grep -qvE 'nginx|stunnel'; then
             echo -e "${A}El puerto $p lo usa otro servicio; elige otro.${N}"
-            defecto="$p"; continue
+            defecto="$p"; conflicto_puerto || return; continue
         fi
         break
     done
@@ -750,7 +827,7 @@ EOF
     if ! nginx_instalado || ! command -v stunnel4 >/dev/null 2>&1; then
         echo -e "${R}No se pudo instalar Nginx o stunnel4.${N}"; pausa; return
     fi
-    if ! grep -rqs 'ngx_stream' /etc/nginx/modules-enabled/ 2>/dev/null \
+    if ! grep -Rqs 'ngx_stream' /etc/nginx/modules-enabled/ 2>/dev/null \
        && [ ! -f /usr/lib/nginx/modules/ngx_stream_module.so ]; then
         echo -e "${R}Falta el modulo stream de Nginx (libnginx-mod-stream).${N}"
         pausa; return
@@ -808,7 +885,7 @@ EOF
     # TLS de MEEKTLS/XH2 se mueve a 8443 si estaba en este puerto.
     ws_sitio_propio_escribir
     sitios_tls_propios_escribir
-    if ! nginx -t >/dev/null 2>&1; then
+    if ! nginx_validar; then
         echo -e "${R}nginx -t no valida; revirtiendo.${N}"
         ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -874,7 +951,7 @@ EOF
             ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
         fi
     fi
-    if nginx_instalado && ! nginx -t >/dev/null 2>&1; then
+    if nginx_instalado && ! nginx_validar; then
         echo -e "${R}nginx -t no valida; revirtiendo.${N}"
         ssl_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
@@ -1037,11 +1114,12 @@ ws_sitio_propio_escribir() {
         return 0
     fi
     propio=$(ws_puerto_propio)
+    retirar_sitio_default_ubuntu "$propio"
     mkdir -p "$(dirname "$WS_SITIO")" "$(dirname "$WS_ACTIVO_SITIO")"
     cat > "$WS_SITIO.tmp" <<EOF
 # $MARCA - WebSocket SSH detras de Nginx (sin TLS, app X CLOUD)
 server {
-    listen $propio http2;
+    listen $propio;
     server_name _;
 
 $(ws_location)
@@ -1056,7 +1134,7 @@ $(wgws_location)
 EOF
     mv "$WS_SITIO.tmp" "$WS_SITIO"
     ln -sf "$WS_SITIO" "$WS_ACTIVO_SITIO"
-    nginx -t >/dev/null 2>&1
+    nginx_validar
 }
 
 # Aplica la ruta en Nginx: sitio de V2Ray (si existe), sitio
@@ -1071,7 +1149,7 @@ ws_nginx_aplicar() {
     # El sitio TLS de MEEKTLS/XH2 puede tener que moverse de puerto.
     sitios_tls_propios_escribir || return 1
     ssl_stream_escribir
-    nginx -t >/dev/null 2>&1
+    nginx_validar
 }
 
 ws_token_asegurar() {
@@ -1218,7 +1296,7 @@ ws_revertir() { # directorio_respaldo
         systemctl stop vpnpack-ws 2>/dev/null
     fi
     if [ "${WS_NGINX_ESTABA:-0}" = "1" ]; then
-        nginx -t >/dev/null 2>&1 && { systemctl reload nginx 2>/dev/null \
+        nginx_validar && { systemctl reload nginx 2>/dev/null \
             || systemctl restart nginx 2>/dev/null; }
     else
         systemctl stop nginx 2>/dev/null
@@ -1280,38 +1358,38 @@ EOF
             fi
             if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
                 echo -e "${A}El puerto $propio lo usa SSL/TLS; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if meektls_necesita_sitio_propio \
                && [ "$propio" = "$(meektls_puerto_propio)" ]; then
                 echo -e "${A}El puerto $propio lo usa MEEKTLS (TLS); elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if xh2_necesita_sitio_propio \
                && [ "$propio" = "$(xh2_puerto_propio)" ]; then
                 echo -e "${A}El puerto $propio lo usa XH2 (TLS); elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if xless_necesita_sitio_propio \
                && [ "$propio" = "$(xless_puerto_propio)" ]; then
                 echo -e "${A}El puerto $propio lo usa XLESS (TLS); elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if wgws_necesita_sitio_propio \
                && [ "$propio" = "$(wgws_puerto_propio)" ]; then
                 echo -e "${A}El puerto $propio lo usa WireGuard WS (TLS); elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if xless_activo && [ "$(xless_puerto_tls)" -gt 0 ] \
                && [ "$propio" = "$(xless_puerto_tls)" ]; then
                 echo -e "${A}El puerto $propio lo usa el TLS directo de XLESS; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             ocupantes=$(puerto_ocupantes "$propio")
             if [ -n "$ocupantes" ] \
                && echo "$ocupantes" | grep -qv nginx; then
                 echo -e "${A}El puerto $propio lo usa otro servicio; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             break
         done
@@ -1356,8 +1434,7 @@ EOF
     systemctl is-active --quiet nginx 2>/dev/null && WS_NGINX_ESTABA=1
 
     echo "$ruta $interno 1 $propio" > "$WS_CONF"
-    cp "$BASE/wsproxy" /usr/local/bin/vpnpack-wsproxy
-    chmod +x /usr/local/bin/vpnpack-wsproxy
+    install -m 755 "$BASE/wsproxy" /usr/local/bin/vpnpack-wsproxy
     cat > /etc/systemd/system/vpnpack-ws.service <<EOF
 [Unit]
 Description=WebSocket SSH detras de Nginx
@@ -1687,7 +1764,7 @@ EOF
     mv "$MEEKTLS_SITIO.tmp" "$MEEKTLS_SITIO"
     ln -sf "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
     [ "${1:-}" = "sin-test" ] && return 0
-    nginx -t >/dev/null 2>&1
+    nginx_validar
 }
 
 # Aplica la ruta en Nginx: sitio TLS propio, sitio de V2Ray (si
@@ -1700,7 +1777,7 @@ meektls_nginx_aplicar() {
         nginx_v2ray_escribir "$vp" "$vd" "$vt" || return 1
     fi
     ssl_stream_escribir
-    nginx -t >/dev/null 2>&1
+    nginx_validar
 }
 
 meektls_token_asegurar() {
@@ -1847,7 +1924,7 @@ meektls_revertir() { # directorio_respaldo
         systemctl stop vpnpack-meektls 2>/dev/null
     fi
     if [ "${MEEKTLS_NGINX_ESTABA:-0}" = "1" ]; then
-        nginx -t >/dev/null 2>&1 && { systemctl reload nginx 2>/dev/null \
+        nginx_validar && { systemctl reload nginx 2>/dev/null \
             || systemctl restart nginx 2>/dev/null; }
     else
         systemctl stop nginx 2>/dev/null
@@ -1902,27 +1979,27 @@ EOF
             fi
             if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
                 echo -e "${A}El puerto $propio lo usa SSH por SSL; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if ws_necesita_sitio_propio \
                && [ "$propio" = "$(ws_puerto_propio)" ]; then
                 echo -e "${A}El puerto $propio lo usa WebSocket en claro; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if xless_activo && [ "$(xless_puerto_tls)" -gt 0 ] \
                && [ "$propio" = "$(xless_puerto_tls)" ]; then
                 echo -e "${A}El puerto $propio lo usa el TLS directo de XLESS; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if [ -e "$NGINX_ACTIVO" ] && [ "$propio" = "$vp" ]; then
                 echo -e "${A}El puerto $propio lo usa V2Ray en claro; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             ocupantes=$(puerto_ocupantes "$propio")
             if [ -n "$ocupantes" ] \
                && echo "$ocupantes" | grep -qv nginx; then
                 echo -e "${A}El puerto $propio lo usa otro servicio; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             break
         done
@@ -1979,8 +2056,7 @@ EOF
     systemctl is-active --quiet nginx 2>/dev/null && MEEKTLS_NGINX_ESTABA=1
 
     echo "$ruta $interno 1 $propio" > "$MEEKTLS_CONF"
-    cp "$BASE/meek" /usr/local/bin/vpnpack-meektls
-    chmod +x /usr/local/bin/vpnpack-meektls
+    install -m 755 "$BASE/meek" /usr/local/bin/vpnpack-meektls
     cat > /etc/systemd/system/vpnpack-meektls.service <<EOF
 [Unit]
 Description=MEEKTLS detras de Nginx
@@ -2344,7 +2420,7 @@ EOF
     mv "$XH2_SITIO.tmp" "$XH2_SITIO"
     ln -sf "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
     [ "${1:-}" = "sin-test" ] && return 0
-    nginx -t >/dev/null 2>&1
+    nginx_validar
 }
 
 # Sitio TLS propio compartido de MEEKTLS, XH2, XLESS y
@@ -2382,7 +2458,7 @@ sitios_tls_propios_escribir() {
               "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
     fi
     command -v nginx >/dev/null 2>&1 || return 0
-    nginx -t >/dev/null 2>&1
+    nginx_validar
 }
 
 # Aplica la ruta en Nginx: sitio de V2Ray (si existe), sitio en
@@ -2397,7 +2473,7 @@ xh2_nginx_aplicar() {
     ws_sitio_propio_escribir || return 1
     sitios_tls_propios_escribir || return 1
     ssl_stream_escribir
-    nginx -t >/dev/null 2>&1
+    nginx_validar
 }
 
 xh2_token_asegurar() {
@@ -2564,7 +2640,7 @@ xh2_revertir() { # directorio_respaldo
         systemctl stop vpnpack-h2 2>/dev/null
     fi
     if [ "${XH2_NGINX_ESTABA:-0}" = "1" ]; then
-        nginx -t >/dev/null 2>&1 && { systemctl reload nginx 2>/dev/null \
+        nginx_validar && { systemctl reload nginx 2>/dev/null \
             || systemctl restart nginx 2>/dev/null; }
     else
         systemctl stop nginx 2>/dev/null
@@ -2624,27 +2700,27 @@ EOF
             fi
             if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
                 echo -e "${A}El puerto $propio lo usa SSH por SSL; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if ws_necesita_sitio_propio \
                && [ "$propio" = "$(ws_puerto_propio)" ]; then
                 echo -e "${A}El puerto $propio lo usa WebSocket en claro; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if xless_activo && [ "$(xless_puerto_tls)" -gt 0 ] \
                && [ "$propio" = "$(xless_puerto_tls)" ]; then
                 echo -e "${A}El puerto $propio lo usa el TLS directo de XLESS; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if [ -e "$NGINX_ACTIVO" ] && [ "$propio" = "$vp" ]; then
                 echo -e "${A}El puerto $propio lo usa V2Ray en claro; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             ocupantes=$(puerto_ocupantes "$propio")
             if [ -n "$ocupantes" ] \
                && echo "$ocupantes" | grep -qv nginx; then
                 echo -e "${A}El puerto $propio lo usa otro servicio; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             break
         done
@@ -2702,8 +2778,7 @@ EOF
     systemctl is-active --quiet nginx 2>/dev/null && XH2_NGINX_ESTABA=1
 
     echo "$ruta $interno 1 $propio" > "$XH2_CONF"
-    cp "$BASE/h2" /usr/local/bin/vpnpack-h2
-    chmod +x /usr/local/bin/vpnpack-h2
+    install -m 755 "$BASE/h2" /usr/local/bin/vpnpack-h2
     cat > /etc/systemd/system/vpnpack-h2.service <<EOF
 [Unit]
 Description=XH2 detras de Nginx
@@ -3043,7 +3118,7 @@ EOF
     mv "$XLESS_SITIO.tmp" "$XLESS_SITIO"
     ln -sf "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
     [ "${1:-}" = "sin-test" ] && return 0
-    nginx -t >/dev/null 2>&1
+    nginx_validar
 }
 
 # Aplica la ruta en Nginx: sitio de V2Ray (si existe), sitio en
@@ -3058,7 +3133,7 @@ xless_nginx_aplicar() {
     ws_sitio_propio_escribir || return 1
     sitios_tls_propios_escribir || return 1
     ssl_stream_escribir
-    nginx -t >/dev/null 2>&1
+    nginx_validar
 }
 
 # Explica por donde entra la ruta segun el estado actual, con
@@ -3334,7 +3409,7 @@ xless_revertir() { # directorio_respaldo
         systemctl stop vpnpack-xless 2>/dev/null
     fi
     if [ "${XLESS_NGINX_ESTABA:-0}" = "1" ]; then
-        nginx -t >/dev/null 2>&1 && { systemctl reload nginx 2>/dev/null \
+        nginx_validar && { systemctl reload nginx 2>/dev/null \
             || systemctl restart nginx 2>/dev/null; }
     else
         systemctl stop nginx 2>/dev/null
@@ -3383,37 +3458,37 @@ EOF
         if [ "$tls" -gt 0 ] && ssl_activo \
            && [ "$tls" = "$(ssl_puerto_publico)" ]; then
             echo -e "${A}El puerto $tls lo usa SSH por SSL; elige otro.${N}"
-            tls0="$tls"; continue
+            tls0="$tls"; conflicto_puerto || return; continue
         fi
         if [ "$tls" -gt 0 ] && ws_necesita_sitio_propio \
            && [ "$tls" = "$(ws_puerto_propio)" ]; then
             echo -e "${A}El puerto $tls lo usa WebSocket en claro; elige otro.${N}"
-            tls0="$tls"; continue
+            tls0="$tls"; conflicto_puerto || return; continue
         fi
         if [ "$tls" -gt 0 ] && [ -e "$NGINX_ACTIVO" ] && [ "$tls" = "$vp" ]; then
             echo -e "${A}El puerto $tls lo usa V2Ray/Nginx; elige otro.${N}"
-            tls0="$tls"; continue
+            tls0="$tls"; conflicto_puerto || return; continue
         fi
         if [ "$tls" -gt 0 ] && meektls_necesita_sitio_propio \
            && [ "$tls" = "$(meektls_puerto_propio)" ]; then
             echo -e "${A}El puerto $tls lo usa el sitio TLS de MEEKTLS; elige otro.${N}"
-            tls0="$tls"; continue
+            tls0="$tls"; conflicto_puerto || return; continue
         fi
         if [ "$tls" -gt 0 ] && xh2_necesita_sitio_propio \
            && [ "$tls" = "$(xh2_puerto_propio)" ]; then
             echo -e "${A}El puerto $tls lo usa el sitio TLS de XH2; elige otro.${N}"
-            tls0="$tls"; continue
+            tls0="$tls"; conflicto_puerto || return; continue
         fi
         if [ "$tls" = "$CHECKUSER_PUERTO" ] && checkuser_activo; then
             echo -e "${A}El puerto $tls lo usa CheckUser; elige otro.${N}"
-            tls0="$tls"; continue
+            tls0="$tls"; conflicto_puerto || return; continue
         fi
         ocupantes=""
         [ "$tls" -gt 0 ] && ocupantes=$(puerto_ocupantes "$tls")
         if [ -n "$ocupantes" ] \
            && echo "$ocupantes" | grep -qvE 'xless'; then
             echo -e "${A}El puerto $tls lo usa otro servicio; elige otro.${N}"
-            tls0="$tls"; continue
+            tls0="$tls"; conflicto_puerto || return; continue
         fi
         break
     done
@@ -3443,26 +3518,26 @@ EOF
             fi
             if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
                 echo -e "${A}El puerto $propio lo usa SSH por SSL; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if ws_necesita_sitio_propio \
                && [ "$propio" = "$(ws_puerto_propio)" ]; then
                 echo -e "${A}El puerto $propio lo usa WebSocket en claro; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if [ -e "$NGINX_ACTIVO" ] && [ "$propio" = "$vp" ]; then
                 echo -e "${A}El puerto $propio lo usa V2Ray en claro; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if [ "$propio" = "$CHECKUSER_PUERTO" ] && checkuser_activo; then
                 echo -e "${A}El puerto $propio lo usa CheckUser; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             ocupantes=$(puerto_ocupantes "$propio")
             if [ -n "$ocupantes" ] \
                && echo "$ocupantes" | grep -qv nginx; then
                 echo -e "${A}El puerto $propio lo usa otro servicio; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             break
         done
@@ -3520,8 +3595,7 @@ EOF
     systemctl is-active --quiet nginx 2>/dev/null && XLESS_NGINX_ESTABA=1
 
     echo "$ruta $interno 1 $propio $tls" > "$XLESS_CONF"
-    cp "$BASE/xless" /usr/local/bin/vpnpack-xless
-    chmod +x /usr/local/bin/vpnpack-xless
+    install -m 755 "$BASE/xless" /usr/local/bin/vpnpack-xless
     cat > /etc/systemd/system/vpnpack-xless.service <<EOF
 [Unit]
 Description=XLESS (websocket tras Nginx y TLS directo)
@@ -3859,7 +3933,7 @@ EOF
     mv "$WGWS_SITIO.tmp" "$WGWS_SITIO"
     ln -sf "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
     [ "${1:-}" = "sin-test" ] && return 0
-    nginx -t >/dev/null 2>&1
+    nginx_validar
 }
 
 # Aplica la ruta en Nginx: sitio de V2Ray (si existe), sitio en
@@ -3874,7 +3948,7 @@ wgws_nginx_aplicar() {
     ws_sitio_propio_escribir || return 1
     sitios_tls_propios_escribir || return 1
     ssl_stream_escribir
-    nginx -t >/dev/null 2>&1
+    nginx_validar
 }
 
 wgws_token_asegurar() {
@@ -4370,7 +4444,7 @@ wgws_revertir() { # directorio_respaldo
         systemctl stop vpnpack-wgws 2>/dev/null
     fi
     if [ "${WGWS_NGINX_ESTABA:-0}" = "1" ]; then
-        nginx -t >/dev/null 2>&1 && { systemctl reload nginx 2>/dev/null \
+        nginx_validar && { systemctl reload nginx 2>/dev/null \
             || systemctl restart nginx 2>/dev/null; }
     else
         systemctl stop nginx 2>/dev/null
@@ -4422,7 +4496,7 @@ EOF
         if [ -n "$ocupantes" ] \
            && [ "$(wg show "$WG_IFACE" listen-port 2>/dev/null)" != "$wg" ]; then
             echo -e "${A}El UDP $wg lo usa otro servicio; elige otro.${N}"
-            wg0="$wg"; continue
+            wg0="$wg"; conflicto_puerto || return; continue
         fi
         break
     done
@@ -4456,31 +4530,31 @@ EOF
             fi
             if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
                 echo -e "${A}El puerto $propio lo usa SSH por SSL; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if ws_necesita_sitio_propio \
                && [ "$propio" = "$(ws_puerto_propio)" ]; then
                 echo -e "${A}El puerto $propio lo usa WebSocket en claro; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if [ -e "$NGINX_ACTIVO" ] && [ "$propio" = "$vp" ]; then
                 echo -e "${A}El puerto $propio lo usa V2Ray en claro; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if [ "$propio" = "$CHECKUSER_PUERTO" ] && checkuser_activo; then
                 echo -e "${A}El puerto $propio lo usa CheckUser; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             if xless_activo && [ "$(xless_puerto_tls)" -gt 0 ] \
                && [ "$propio" = "$(xless_puerto_tls)" ]; then
                 echo -e "${A}El puerto $propio lo usa el TLS directo de XLESS; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             ocupantes=$(puerto_ocupantes "$propio")
             if [ -n "$ocupantes" ] \
                && echo "$ocupantes" | grep -qv nginx; then
                 echo -e "${A}El puerto $propio lo usa otro servicio; elige otro.${N}"
-                defecto="$propio"; continue
+                defecto="$propio"; conflicto_puerto || return; continue
             fi
             break
         done
@@ -4559,8 +4633,7 @@ EOF
         wgws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
     fi
     wgws_ipforward_aplicar
-    cp "$BASE/wgws" /usr/local/bin/vpnpack-wgws
-    chmod +x /usr/local/bin/vpnpack-wgws
+    install -m 755 "$BASE/wgws" /usr/local/bin/vpnpack-wgws
     cat > /etc/systemd/system/vpnpack-wgws.service <<EOF
 [Unit]
 Description=WireGuard WS (puente websocket a WireGuard local)
@@ -4791,7 +4864,7 @@ tcp_elegir_puerto() { # defecto
         case "$puertos" in ''|,*|*,|*,,*) ok=0 ;; esac
         if [ "$ok" != 1 ]; then
             echo -e "${R}Puertos invalidos; ejemplo: 8080,90${N}" >&2
-            defecto="$puertos"; continue
+            defecto="$puertos"; conflicto_puerto || return; continue
         fi
         echo "$puertos"; return 0
     done
@@ -4854,7 +4927,7 @@ EOF
         echo "Escucha directo en los puertos publicos, sin Nginx."
         echo "Solo pide contrasena: si no coincide, cierra en silencio."
         echo
-        puerto=$(tcp_elegir_puerto "$puerto0")
+        puerto=$(tcp_elegir_puerto "$puerto0"); [ -n "$puerto" ] || { pausa; return; }
     else
         puerto="$1"
     fi
@@ -4872,8 +4945,7 @@ EOF
     systemctl is-active --quiet vpnpack-tcp 2>/dev/null && TCP_ESTABA=1
 
     echo "$puerto 1" > "$TCP_CONF"
-    cp "$BASE/tcp" /usr/local/bin/vpnpack-tcp
-    chmod +x /usr/local/bin/vpnpack-tcp
+    install -m 755 "$BASE/tcp" /usr/local/bin/vpnpack-tcp
     cat > /etc/systemd/system/vpnpack-tcp.service <<EOF
 [Unit]
 Description=$TCP_NOMBRE (TCP crudo propio, sin SNI/Host/payload, solo contrasena)
@@ -5079,7 +5151,7 @@ udp_elegir_puerto() { # defecto
         case "$puertos" in ''|,*|*,|*,,*) ok=0 ;; esac
         if [ "$ok" != 1 ]; then
             echo -e "${R}Puertos invalidos; ejemplo: 443${N}" >&2
-            defecto="$puertos"; continue
+            defecto="$puertos"; conflicto_puerto || return; continue
         fi
         case ",$puertos," in *,53,*)
             echo -e "${A}Ojo: 53/udp choca con XDNS y SlowDNS; no pueden estar activos a la vez en ese puerto.${N}" >&2 ;;
@@ -5151,7 +5223,7 @@ EOF
         echo "XDNS queda aparte en 53/udp, asi que no chocan."
         echo "Solo pide contrasena: si no coincide, silencio total."
         echo
-        puerto=$(udp_elegir_puerto "$puerto0")
+        puerto=$(udp_elegir_puerto "$puerto0"); [ -n "$puerto" ] || { pausa; return; }
     else
         puerto="$1"
     fi
@@ -5169,8 +5241,7 @@ EOF
     systemctl is-active --quiet vpnpack-udp 2>/dev/null && UDP_ESTABA=1
 
     echo "$puerto 1" > "$UDP_CONF"
-    cp "$BASE/udp" /usr/local/bin/vpnpack-udp
-    chmod +x /usr/local/bin/vpnpack-udp
+    install -m 755 "$BASE/udp" /usr/local/bin/vpnpack-udp
     cat > /etc/systemd/system/vpnpack-udp.service <<EOF
 [Unit]
 Description=$UDP_NOMBRE (UDP directo propio, sin SNI/Host/payload, solo contrasena)
@@ -5466,12 +5537,27 @@ EOF
         pausa; return
     fi
     ocupantes=$(puerto_ocupantes_udp 53)
+    # Ubuntu de serie: systemd-resolved escucha el stub
+    # 127.0.0.53:53. Se apaga solo el stub (el DNS del sistema
+    # sigue por /run/systemd/resolve/resolv.conf) para liberar
+    # el 53; si el ocupante es otro, no se toca nada.
+    if [ -n "$ocupantes" ] \
+       && ! echo "$ocupantes" | grep -qvE 'vpnpack-dns|systemd-resolve' \
+       && echo "$ocupantes" | grep -q '127.0.0.53'; then
+        echo "Apagando el stub DNS de systemd-resolved (127.0.0.53:53)..."
+        mkdir -p /etc/systemd/resolved.conf.d
+        printf '[Resolve]\nDNSStubListener=no\n' \
+            > /etc/systemd/resolved.conf.d/vpnpack-xdns.conf
+        ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+        systemctl restart systemd-resolved 2>/dev/null
+        ocupantes=$(puerto_ocupantes_udp 53)
+    fi
     if [ -n "$ocupantes" ] && echo "$ocupantes" | grep -qvE 'vpnpack-dns'; then
         echo -e "${R}El puerto 53/udp ya lo usa otro servicio:${N}"
         echo "$ocupantes"
         echo "Puede ser SlowDNS/dnstt (no pueden estar activos a la"
         echo "vez que $DNS_NOMBRE) o systemd-resolved. Desactivalo"
-        echo "primero; no se instala nada."
+        echo "primero; $DNS_NOMBRE no se instalo."
         pausa; return
     fi
 
@@ -5484,8 +5570,7 @@ EOF
     systemctl is-active --quiet vpnpack-dns 2>/dev/null && DNS_ESTABA=1
 
     echo "$dominio 1" > "$DNS_CONF"
-    cp "$BASE/dns" /usr/local/bin/vpnpack-dns
-    chmod +x /usr/local/bin/vpnpack-dns
+    install -m 755 "$BASE/dns" /usr/local/bin/vpnpack-dns
     cat > /etc/systemd/system/vpnpack-dns.service <<EOF
 [Unit]
 Description=$DNS_NOMBRE (tunel propio en DNS TXT, solo dominio y contrasena)
@@ -5738,7 +5823,7 @@ hysteria_elegir_puerto() { # defecto
             else
                 echo -e "${A}El puerto $puerto/udp lo usa otro servicio; elige otro.${N}" >&2
             fi
-            defecto="$puerto"; continue
+            defecto="$puerto"; conflicto_puerto || return; continue
         fi
         # Aunque no este escuchando ahora, si XUDP esta activado en
         # ese puerto chocarian al arrancar los dos.
@@ -5748,12 +5833,12 @@ EOF
         if [ "$udp_activo_hy" = "1" ]; then
             case ",$udp_puertos," in *",$puerto,"*)
                 echo -e "${A}$UDP_NOMBRE esta activado en $puerto/udp; desactivalo o elige otro puerto.${N}" >&2
-                defecto="$puerto"; continue ;;
+                defecto="$puerto"; conflicto_puerto || return; continue ;;
             esac
         fi
         if [ "$puerto" = "53" ] && dns_activo; then
             echo -e "${A}$DNS_NOMBRE esta activado en 53/udp; elige otro puerto.${N}" >&2
-            defecto="$puerto"; continue
+            defecto="$puerto"; conflicto_puerto || return; continue
         fi
         echo "$puerto"; return 0
     done
@@ -5854,6 +5939,7 @@ v2ray_elegir_puerto() {
         if ! puerto_libre_o_nginx "$puerto"; then
             echo -e "${A}El puerto $puerto lo usa otro servicio; elige otro.${N}" >&2
             defecto="$puerto"
+            conflicto_puerto || return 1
             continue
         fi
         echo "$puerto"
@@ -5882,8 +5968,9 @@ EOF
     ssl_certificate_key /etc/letsencrypt/live/$dominio/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;"
     else
-        ssl="    listen $puerto http2;"
+        ssl="    listen $puerto;"
     fi
+    [ "$tls" = "1" ] || retirar_sitio_default_ubuntu "$puerto"
     mkdir -p "$(dirname "$NGINX_SITIO")" "$(dirname "$NGINX_ACTIVO")"
     cat > "$NGINX_SITIO.tmp" <<EOF
 # $MARCA - V2Ray/Xray detras de Nginx (WebSocket, app X CLOUD)
@@ -5927,7 +6014,7 @@ $(wgws_location)
 EOF
     mv "$NGINX_SITIO.tmp" "$NGINX_SITIO"
     ln -sf "$NGINX_SITIO" "$NGINX_ACTIVO"
-    nginx -t >/dev/null 2>&1
+    nginx_validar
 }
 
 # Regenera config.json con los clientes vigentes de VMess, VLESS
@@ -5938,7 +6025,7 @@ xray_regenerar() {
     local pv pm hoy clientes_vless="" clientes_vmess="" clientes_hy=""
     local sep_v="" sep_m="" sep_h="" nombre credencial vence proto inbounds=""
     local hy_puerto hy_activo hy_obfs hy_sni hy_cert hy_clave hy_tipo hy_dominio
-    local hy_finalmask="" respaldo_xray=""
+    local hy_finalmask="" respaldo_xray="" salida_xray=""
     read -r pv pm <<EOF
 $(xray_puertos)
 EOF
@@ -5990,8 +6077,10 @@ EOF
 EOF
     # Validar antes de aplicar; si no valida, se conserva la anterior.
     if xray_instalado; then
-        if ! xray run -test -config "$XRAY_CONF.tmp" >/dev/null 2>&1; then
+        salida_xray=$(xray run -test -config "$XRAY_CONF.tmp" 2>&1)
+        if [ $? -ne 0 ]; then
             echo -e "${R}La config de Xray no valido; se conserva la anterior.${N}"
+            echo "$salida_xray" | sed -E 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<uuid>/g; s/("password"[[:space:]]*:[[:space:]]*")[^"]*/\1<clave>/g' >&2
             rm -f "$XRAY_CONF.tmp"
             return 1
         fi
@@ -6207,7 +6296,7 @@ EOF
     [ -f "$NGINXV" ] && habia_nginxv=1
     if [ "$dominio" = "-" ]; then dominio=""; fi
     read -rp "Dominio (vacio = sin dominio, sin TLS, puerto 80) [$dominio]: " r
-    [ -n "$r" ] && dominio="$r"
+    [ -n "$r" ] && dominio=$(echo "$r" | tr 'A-Z' 'a-z')
     tls=0
     if [ -n "$dominio" ]; then
         if ! echo "$dominio" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'; then
@@ -6232,13 +6321,25 @@ EOF
         defecto=80
     fi
     echo "Puerto publico de Nginx:"
-    puerto=$(v2ray_elegir_puerto "$defecto" "$pv" "$pm")
+    puerto=$(v2ray_elegir_puerto "$defecto" "$pv" "$pm"); [ -n "$puerto" ] || { pausa; return; }
 
     instalar_paquetes curl unzip nginx openssl
     if ! xray_instalado; then
-        local tmp; tmp=$(mktemp -d)
-        curl -L -o "$tmp/xray.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
-        unzip -o "$tmp/xray.zip" xray -d /usr/local/bin >/dev/null; chmod +x /usr/local/bin/xray
+        local tmp arq; tmp=$(mktemp -d)
+        case "$(uname -m)" in
+            x86_64|amd64) arq=64 ;;
+            aarch64|arm64) arq=arm64-v8a ;;
+            *) arq="" ;;
+        esac
+        if [ -z "$arq" ]; then
+            echo -e "${R}Arquitectura $(uname -m) sin binario Xray conocido.${N}"
+        elif curl -fL -o "$tmp/xray.zip" \
+                "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-$arq.zip" \
+             && unzip -o "$tmp/xray.zip" xray -d /usr/local/bin >/dev/null; then
+            chmod +x /usr/local/bin/xray
+        else
+            echo -e "${R}No se pudo descargar Xray (revisa la red).${N}"
+        fi
         rm -rf "$tmp"
     fi
     if ! xray_instalado || ! nginx_instalado; then
@@ -6247,11 +6348,26 @@ EOF
 
     if [ "$tls" = "1" ] && [ ! -f "/etc/letsencrypt/live/$dominio/fullchain.pem" ]; then
         instalar_paquetes certbot
-        read -rp "Correo para Let's Encrypt: " correo
+        read -rp "Correo para Let's Encrypt (vacio = sin correo): " correo
         echo "Pidiendo certificado para $dominio (el dominio debe apuntar a esta IP"
         echo "y el puerto 80 debe estar libre para la validacion)..."
-        if ! certbot certonly --standalone --preferred-challenges http \
-                -d "$dominio" --agree-tos -m "$correo" --non-interactive; then
+        # certbot standalone necesita el 80: nginx recien instalado
+        # ya escucha ahi con el sitio default. Se para y se reanuda.
+        local nginx_estaba=0 cert_ok=0
+        systemctl is-active --quiet nginx 2>/dev/null && nginx_estaba=1
+        [ "$nginx_estaba" = "1" ] && systemctl stop nginx
+        if [ -n "$correo" ]; then
+            certbot certonly --standalone --preferred-challenges http \
+                -d "$dominio" --agree-tos -m "$correo" --non-interactive \
+                && cert_ok=1
+        else
+            certbot certonly --standalone --preferred-challenges http \
+                -d "$dominio" --agree-tos \
+                --register-unsafely-without-email --non-interactive \
+                && cert_ok=1
+        fi
+        [ "$nginx_estaba" = "1" ] && systemctl start nginx
+        if [ "$cert_ok" != "1" ]; then
             echo -e "${R}No se pudo obtener el certificado.${N}"
             read -rp "Seguir sin TLS (security=none, puerto 80)? (s/n): " r
             case "$r" in
@@ -6307,7 +6423,7 @@ EOF
     if ! xray_regenerar || ! sitios_tls_propios_escribir \
        || ! nginx_v2ray_escribir "$puerto" "$dominio" "$tls" \
        || ! ws_sitio_propio_escribir \
-       || ! ssl_stream_escribir || ! nginx -t >/dev/null 2>&1; then
+       || ! ssl_stream_escribir || ! nginx_validar; then
         echo -e "${R}Validacion fallida; revirtiendo a la config anterior.${N}"
         if [ -n "$respaldo_puertos" ]; then echo "$respaldo_puertos" > "$PUERTOSV"; else rm -f "$PUERTOSV"; fi
         if [ -n "$respaldo_nginxv" ]; then echo "$respaldo_nginxv" > "$NGINXV"; else rm -f "$NGINXV"; fi
@@ -6339,7 +6455,7 @@ EOF
             rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
         fi
         ssl_stream_escribir
-        nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
+        nginx_validar && systemctl reload nginx 2>/dev/null
         pausa; return
     fi
 
@@ -6389,7 +6505,7 @@ v2ray_desactivar() {
     sitios_tls_propios_escribir
     ssl_stream_escribir
     if nginx_instalado && systemctl is-active --quiet nginx 2>/dev/null; then
-        if nginx -t >/dev/null 2>&1; then
+        if nginx_validar; then
             systemctl reload nginx
         else
             echo -e "${A}nginx -t no valida sin el sitio; no se recargo Nginx.${N}"
@@ -6901,7 +7017,7 @@ checkuser_instalar() {
     # Si otro servicio ya escucha en 8443 (p. ej. el sitio TLS
     # propio de MEEKTLS/XH2), no se toca nada.
     ocupantes=$(puerto_ocupantes "$CHECKUSER_PUERTO")
-    if [ -n "$ocupantes" ] && echo "$ocupantes" | grep -qvE 'checkuser'; then
+    if [ -n "$ocupantes" ] && echo "$ocupantes" | grep -qvE 'vpnpack-checkus|checkuser'; then
         echo -e "${R}El puerto $CHECKUSER_PUERTO lo usa otro servicio; CheckUser no se instalo.${N}"
         echo "Desactiva ese servicio o mueve su sitio TLS y reintenta."
         pausa; return
@@ -7227,7 +7343,7 @@ web_instalar() {
         reservado=$(web_puerto_reservado "$puerto")
         if [ -n "$reservado" ]; then
             echo -e "${A}El puerto $puerto lo usa $reservado; elige otro.${N}"
-            defecto="$puerto"; continue
+            defecto="$puerto"; conflicto_puerto || return; continue
         fi
         # Si otro servicio ya escucha ahi (y no es el propio panel
         # web al reinstalar), no se pisa: se pide otro puerto.
@@ -7235,7 +7351,7 @@ web_instalar() {
         if [ -n "$ocupantes" ] \
            && echo "$ocupantes" | grep -qvE 'vpnpack-web|webpanel'; then
             echo -e "${A}El puerto $puerto lo usa otro servicio; elige otro.${N}"
-            defecto="$puerto"; continue
+            defecto="$puerto"; conflicto_puerto || return; continue
         fi
         break
     done
@@ -7517,7 +7633,7 @@ herramienta_desinstalar() {
     [ "$r" = "s" ] || return
     systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-h2 vpnpack-xless vpnpack-wgws vpnpack-tcp vpnpack-udp vpnpack-dns vpnpack-checkuser vpnpack-web 2>/dev/null
     rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO" "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" "$XH2_SITIO" "$XH2_ACTIVO_SITIO" "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO" "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
-    nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
+    nginx_validar && systemctl reload nginx 2>/dev/null
     rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-h2 /usr/local/bin/vpnpack-xless /usr/local/bin/vpnpack-wgws /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns /usr/local/bin/vpnpack-checkuser /usr/local/bin/vpnpack-web
     rm -f /etc/systemd/system/vpnpack-*.service /etc/systemd/system/vpnpack-*.timer
     systemctl daemon-reload
@@ -7613,7 +7729,7 @@ confirmar_desinstalar() { # nombre aviso
 # Recarga Nginx si esta activo y la config valida.
 desinstalar_nginx_recargar() {
     if nginx_instalado && systemctl is-active --quiet nginx 2>/dev/null; then
-        if nginx -t >/dev/null 2>&1; then
+        if nginx_validar; then
             systemctl reload nginx 2>/dev/null
         else
             echo -e "${A}nginx -t no valida; no se recargo Nginx.${N}"
@@ -7763,12 +7879,15 @@ accion_puertos_validos() { # lista "8080,90"
     local lista="$1" puerto
     [[ "$lista" =~ ^[0-9,]+$ ]] || return 1
     case "$lista" in ,*|*,) return 1 ;; esac
-    local IFS=','
+    local IFS=',' vistos=" "
     for puerto in $lista; do
-        case "$puerto" in ''|*[!0-9]*) return 1 ;; esac
+        case "$puerto" in ''|*[!0-9]*|0*) return 1 ;; esac
         [ "${#puerto}" -le 5 ] || return 1
         [ "$puerto" -ge 1 ] 2>/dev/null \
             && [ "$puerto" -le 65535 ] 2>/dev/null || return 1
+        [ "$puerto" = "22" ] && return 1
+        case "$vistos" in *" $puerto "*) return 1 ;; esac
+        vistos="$vistos$puerto "
     done
     return 0
 }
