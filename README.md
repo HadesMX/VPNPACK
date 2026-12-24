@@ -31,7 +31,11 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   MEEKTLS (POST dentro de TLS detras de Nginx, ruta
   `/meektls` con token secreto, SNI y Host libres), XH2 (un solo stream
   HTTP/2 POST detras de Nginx, ruta `/xh2` con token secreto, parece
-  streaming `video/mp2t`, SNI, Host y User-Agent libres), XTCP (TCP crudo propio,
+  streaming `video/mp2t`, SNI, Host y User-Agent libres), XLESS (tipo
+  VLESS propio, websocket tras Nginx por ruta `/xless` y TLS directo
+  opcional, usuarios UUID con vencimiento), WireGuard WS (WireGuard
+  real por websocket tras Nginx, ruta `/wg` con token secreto, SNI y
+  Host libres, sin payload; peers con vencimiento, ver abajo), XTCP (TCP crudo propio,
   sin SNI/Host/payload, solo contrasena, directo en los puertos 8080 y 90 sin
   Nginx), XUDP (UDP directo propio, sin SNI/Host/payload, solo contrasena,
   directo en el puerto UDP 443 sin Nginx, parece QUIC), XDNS (tunel
@@ -132,6 +136,59 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   (host = dominio de V2Ray si hay, si no la IP publica; el
   puerto es el publico de la ruta, 443 salvo sitio propio en
   otro puerto).
+- `vpnpack/wgws` — binario Go estatico del puente WireGuard WS
+  (fuente `vpnpack/wgws.go`, solo stdlib; escucha solo en
+  127.0.0.1:10007, token en `/etc/vpnpack/wgws.token` leido en
+  cada handshake con comparacion constante, limites de
+  conexiones global/por IP (`X-Real-IP`), timeout de handshake,
+  ping websocket periodico y registro solo con conteos).
+  Contrato fijo con la app: handshake websocket GET a la ruta
+  (defecto `/wg`) con Host libre, `Upgrade: websocket`,
+  `Sec-WebSocket-Key`, User-Agent libre y `X-VPNPACK-Token`;
+  respuesta 101 con `Sec-WebSocket-Accept` si viene la clave y
+  404 generico sin/mal token o ruta. Tras el handshake, cada
+  trama binaria enmascarada del cliente es exactamente un
+  paquete WireGuard y el servidor responde tramas binarias sin
+  enmascarar, una por paquete de vuelta; ping/pong estandar y
+  sin payload. Por cada conexion se abre un socket UDP local
+  hacia `127.0.0.1:<puerto WG>` (defecto 51820), asi WireGuard
+  ve un endpoint por conexion y hace roaming al reconectar.
+  Tras Nginx por el 443: con V2Ray+TLS va en el sitio del
+  dominio, con MEEKTLS/XH2/XLESS en su sitio TLS propio
+  compartido y si no en sitio TLS propio con certificado
+  autofirmado y `server_name _` (SNI y Host libres),
+  conviviendo con SSL/V2Ray/WebSocket/MEEKTLS/XH2/XLESS por
+  SNI/ruta; ademas la ruta va en los sitios en claro de V2Ray
+  y WebSocket cuando ya existen. Unica salvedad: si SSL+Nginx
+  comparte el 443, el `ssl_preread` manda el SNI del dominio de
+  V2Ray a Nginx y cualquier otro SNI a SSH por SSL. En el
+  panel: Protocolos → WireGuard WS → crear/borrar/listar/
+  renovar peer, ver config para la app, eliminar vencidos,
+  instalar/activar, desactivar, ruta/puerto WG y ver/rotar
+  token. Instalar pone `wireguard-tools` por apt, crea la
+  interfaz `wg-vpnpack` (10.66.0.1/24, `wg-quick@wg-vpnpack`,
+  config `/etc/wireguard/wg-vpnpack.conf` 600) con llaves del
+  servidor generadas una vez (600, se conservan al reinstalar,
+  igual que peers y token) y peers con llave de cliente
+  generada por el panel, IP interna unica 10.66.0.x y
+  vencimiento (el peer vencido sale de la interfaz al listar/
+  limpiar y no entra en la config regenerada; la privada solo
+  se muestra al crear y en Ver config). El puerto UDP de
+  WireGuard es solo local: no se abre en el firewall publico
+  y el `PostUp` deja una regla INPUT que descarta ese UDP si
+  no entra por `lo`. NAT MASQUERADE de 10.66.0.0/24 por la
+  interfaz de salida, FORWARD de la interfaz e
+  `ip_forward=1` (archivo en `/etc/sysctl.d/` + PostUp) se
+  aplican al instalar/subir y se revierten al desactivar/bajar
+  (PostDown quita las reglas de iptables e ip_forward vuelve
+  al valor anterior guardado). Servicios systemd
+  `wg-quick@wg-vpnpack` y `vpnpack-wgws`, idempotente con
+  reversion si `nginx -t`, WireGuard o el puente no arrancan.
+  En la app: servidor, puerto publico, ruta, token, SNI/Host
+  libres y la config WireGuard del peer (llave privada,
+  Address 10.66.0.x/32, DNS, MTU 1280 sugerido, llave publica
+  del servidor, AllowedIPs 0.0.0.0/0, PersistentKeepalive 25,
+  sin Endpoint UDP porque los paquetes van por el websocket).
 - `vpnpack/tcp` — binario Go estatico del servidor XTCP (TCP crudo propio)
   (fuente `vpnpack/tcp.go`, solo stdlib; escucha directo en el puerto
   publicos, defecto 8080 y 90, sin Nginx; contrasena en `/etc/vpnpack/tcp.pass`
@@ -199,10 +256,10 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
 - Todo con `apt-get` y systemd; el WebSocket es binario Go, sin Python.
 - Idempotente: reinstalar un protocolo no rompe lo demas; la config
 - **No probado todavia en un VPS real ni en el telefono**: sintaxis
-  revisada y, para XUDP, XDNS, XH2 y XLESS, pruebas locales del
-  contrato con cliente propio (`go test udp.go udp_test.go`,
+  revisada y, para XUDP, XDNS, XH2, XLESS y WireGuard WS, pruebas
+  locales del contrato con cliente propio (`go test udp.go udp_test.go`,
   `go test dns.go dns_test.go`, `go test h2.go h2_test.go`,
-  `go test xless.go xless_test.go` y
+  `go test xless.go xless_test.go`, `go test wgws.go wgws_test.go` y
   `go test checkuser.go checkuser_test.go` en
   `vpnpack/`; el entorno de desarrollo bloquea las respuestas UDP por
   socket, asi que esas pruebas llaman directo al manejador, y la de
@@ -212,6 +269,12 @@ Instalacion local (desde el ZIP descomprimido): `bash install && vpnpack`
   existente y no existente; XLESS se probo local con cliente
   websocket manual y TLS directo contra eco TCP, UUID
   bueno/malo/vencido, ruta mala 404 y UDP con socket falso de
-  eco: el paso por Nginx y el telefono quedan sin probar).
+  eco: el paso por Nginx y el telefono quedan sin probar;
+  WireGuard WS se probo local con cliente websocket manual
+  (handshake con/sin token, ruta mala 404, relevo de datagrama
+  ida/vuelta contra eco UDP falso, trama enmascarada, ping/pong
+  y fragmentado) y la logica de peers del panel con comandos
+  falsos: el modulo WireGuard del kernel, `wg-quick`, NAT,
+  Nginx y el telefono quedan sin probar en un VPS real).
   Antes de usarlo en produccion, probarlo en una maquina de prueba
   y abrir los puertos en el firewall del proveedor (AWS, etc.).

@@ -41,6 +41,23 @@ XLESS_DB="$CONF/xless.db"
 XLESS_PEM="$CONF/xless.pem"
 XLESS_SITIO="/etc/nginx/sites-available/vpnpack-xless"
 XLESS_ACTIVO_SITIO="/etc/nginx/sites-enabled/vpnpack-xless"
+# WireGuard WS detras de Nginx: websocket por ruta propia con
+# token; cada trama binaria es un paquete WG que el puente
+# releva por UDP local a la interfaz $WG_IFACE (10.66.0.1/24).
+# Peers con vencimiento en $WGWS_DB
+# (nombre:ip:privada:publica:vence, 600).
+WGWS_CONF="$CONF/wgws.nginx"
+WGWS_TOKEN="$CONF/wgws.token"
+WGWS_PEM="$CONF/wgws.pem"
+WGWS_DB="$CONF/wgws-peers.db"
+WGWS_SERVER_PRIV="$CONF/wgws-server.key"
+WGWS_SERVER_PUB="$CONF/wgws-server.pub"
+WGWS_IPFORWARD_PREV="$CONF/wgws.ipforward-prev"
+WGWS_SYSCTL="/etc/sysctl.d/99-vpnpack-wgws.conf"
+WGWS_SITIO="/etc/nginx/sites-available/vpnpack-wgws"
+WGWS_ACTIVO_SITIO="/etc/nginx/sites-enabled/vpnpack-wgws"
+WG_IFACE="wg-vpnpack"
+WG_CONF_FILE="/etc/wireguard/wg-vpnpack.conf"
 # XTCP (TCP crudo propio): sin SNI/Host/payload, solo contrasena.
 # Escucha directo en sus puertos publicos (defecto 8080 y 90), sin Nginx.
 # Nombre visible facil de cambiar: TCP_NOMBRE (el binario, el
@@ -229,6 +246,19 @@ celda_xless() {
     printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "XLESS" "$texto_puerto"
 }
 
+# WireGuard WS va tras Nginx: ON si el puente y Nginx estan
+# activos; puerto = el publico por donde entra la ruta.
+celda_wgws() {
+    local puerto="" estado="OFF" color="$R" texto_puerto="—"
+    puerto=$(wgws_puerto_publico 2>/dev/null)
+    case "$puerto" in ''|*[!0-9]*) puerto=443 ;; esac
+    if systemctl is-active --quiet vpnpack-wgws 2>/dev/null \
+       && systemctl is-active --quiet nginx 2>/dev/null; then
+        estado="ON"; color="$V"; texto_puerto=":$puerto"
+    fi
+    printf " ${color}● %-3s${N} %-16s ${G}%-8s${N}" "$estado" "WireGuard WS" "$texto_puerto"
+}
+
 # XTCP escucha directo en sus puertos publicos (sin Nginx): ON si
 # su servicio esta activo; puertos = los guardados.
 celda_tcp() {
@@ -271,11 +301,12 @@ estado() {
     celda_meektls
     celda_xh2; echo
     celda_xless
-    celda_tcp; echo
-    celda_udp
-    celda_dns; echo
-    celda_servicio "SlowDNS" "" "dnstt" "53"
-    celda_servicio "Fail2ban" "fail2ban" "fail2ban" ""; echo
+    celda_wgws; echo
+    celda_tcp
+    celda_udp; echo
+    celda_dns
+    celda_servicio "SlowDNS" "" "dnstt" "53"; echo
+    celda_servicio "Fail2ban" "fail2ban" "fail2ban" ""
     celda_servicio "CheckUser" "vpnpack-checkuser" "checkuser" "8443"; echo
 }
 
@@ -585,6 +616,8 @@ ssl_respaldo_guardar() { # directorio
     [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
     [ -f "$XLESS_SITIO" ] && cp -a "$XLESS_SITIO" "$1/xlesssitio"
     [ -e "$XLESS_ACTIVO_SITIO" ] && touch "$1/xlessactivo"
+    [ -f "$WGWS_SITIO" ] && cp -a "$WGWS_SITIO" "$1/wgwssitio"
+    [ -e "$WGWS_ACTIVO_SITIO" ] && touch "$1/wgwsactivo"
     return 0
 }
 
@@ -627,6 +660,13 @@ ssl_respaldo_restaurar() { # directorio
         else rm -f "$XLESS_ACTIVO_SITIO"; fi
     else
         rm -f "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/wgwssitio" ]; then
+        cp -a "$1/wgwssitio" "$WGWS_SITIO"
+        if [ -e "$1/wgwsactivo" ]; then ln -sf "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO";
+        else rm -f "$WGWS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
     fi
 }
 
@@ -992,6 +1032,7 @@ server {
 $(ws_location)
 $(xh2_location)
 $(xless_location)
+$(wgws_location)
 
     location / {
         return 404;
@@ -1095,6 +1136,8 @@ ws_respaldo_guardar() { # directorio
     [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
     [ -f "$XLESS_SITIO" ] && cp -a "$XLESS_SITIO" "$1/xlesssitio"
     [ -e "$XLESS_ACTIVO_SITIO" ] && touch "$1/xlessactivo"
+    [ -f "$WGWS_SITIO" ] && cp -a "$WGWS_SITIO" "$1/wgwssitio"
+    [ -e "$WGWS_ACTIVO_SITIO" ] && touch "$1/wgwsactivo"
     return 0
 }
 
@@ -1141,6 +1184,13 @@ ws_respaldo_restaurar() { # directorio
     else
         rm -f "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
     fi
+    if [ -f "$1/wgwssitio" ]; then
+        cp -a "$1/wgwssitio" "$WGWS_SITIO"
+        if [ -e "$1/wgwsactivo" ]; then ln -sf "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO";
+        else rm -f "$WGWS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
+    fi
 }
 
 # Revierte archivos y servicios. Usa WS_ESTABA / WS_NGINX_ESTABA.
@@ -1179,7 +1229,8 @@ EOF
        || [ "$ruta" = "/" ] || [ "$ruta" = "/vless" ] \
        || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(meektls_ruta)" ] \
        || [ "$ruta" = "$(xh2_ruta)" ] \
-       || [ "$ruta" = "$(xless_ruta)" ]; then
+       || [ "$ruta" = "$(xless_ruta)" ] \
+       || [ "$ruta" = "$(wgws_ruta)" ]; then
         echo -e "${R}Ruta invalida o reservada.${N}"; pausa; return
     fi
     # Puerto del sitio propio sin TLS, solo si hace falta sitio.
@@ -1231,6 +1282,11 @@ EOF
                 echo -e "${A}El puerto $propio lo usa XLESS (TLS); elige otro.${N}"
                 defecto="$propio"; continue
             fi
+            if wgws_necesita_sitio_propio \
+               && [ "$propio" = "$(wgws_puerto_propio)" ]; then
+                echo -e "${A}El puerto $propio lo usa WireGuard WS (TLS); elige otro.${N}"
+                defecto="$propio"; continue
+            fi
             if xless_activo && [ "$(xless_puerto_tls)" -gt 0 ] \
                && [ "$propio" = "$(xless_puerto_tls)" ]; then
                 echo -e "${A}El puerto $propio lo usa el TLS directo de XLESS; elige otro.${N}"
@@ -1262,13 +1318,15 @@ EOF
     if [ "$interno" = "$(meektls_conf | cut -d' ' -f2)" ] \
        || [ "$interno" = "$(xh2_conf | cut -d' ' -f2)" ] \
        || [ "$interno" = "$(xless_conf | cut -d' ' -f2)" ] \
+       || [ "$interno" = "$(wgws_conf | cut -d' ' -f2)" ] \
        || { [ -n "$ocupantes" ] \
             && echo "$ocupantes" | grep -qvE 'wsproxy'; }; then
         interno=10003
         while [ -n "$(puerto_ocupantes "$interno")" ] \
               || [ "$interno" = "$(meektls_conf | cut -d' ' -f2)" ] \
               || [ "$interno" = "$(xh2_conf | cut -d' ' -f2)" ] \
-              || [ "$interno" = "$(xless_conf | cut -d' ' -f2)" ]; do
+              || [ "$interno" = "$(xless_conf | cut -d' ' -f2)" ] \
+              || [ "$interno" = "$(wgws_conf | cut -d' ' -f2)" ]; do
             interno=$((interno + 1))
         done
     fi
@@ -1599,6 +1657,7 @@ server {
 $(meektls_location)
 $(xh2_location)
 $(xless_location)
+$(wgws_location)
 
     location / {
         return 404;
@@ -1708,6 +1767,8 @@ meektls_respaldo_guardar() { # directorio
     [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
     [ -f "$XLESS_SITIO" ] && cp -a "$XLESS_SITIO" "$1/xlesssitio"
     [ -e "$XLESS_ACTIVO_SITIO" ] && touch "$1/xlessactivo"
+    [ -f "$WGWS_SITIO" ] && cp -a "$WGWS_SITIO" "$1/wgwssitio"
+    [ -e "$WGWS_ACTIVO_SITIO" ] && touch "$1/wgwsactivo"
     return 0
 }
 
@@ -1747,6 +1808,13 @@ meektls_respaldo_restaurar() { # directorio
     else
         rm -f "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
     fi
+    if [ -f "$1/wgwssitio" ]; then
+        cp -a "$1/wgwssitio" "$WGWS_SITIO"
+        if [ -e "$1/wgwsactivo" ]; then ln -sf "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO";
+        else rm -f "$WGWS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
+    fi
 }
 
 # Revierte archivos y servicios. Usa MEEKTLS_ESTABA / MEEKTLS_NGINX_ESTABA.
@@ -1768,7 +1836,7 @@ meektls_revertir() { # directorio_respaldo
 
 meektls_instalar() {
     local ruta0 interno0 activo0 propio0 ruta interno propio respaldo
-    local ocupantes defecto vp vd vt ws_interno xh2_interno xless_interno pv pm
+    local ocupantes defecto vp vd vt ws_interno xh2_interno xless_interno wgws_interno pv pm
     read -r ruta0 interno0 activo0 propio0 <<EOF
 $(meektls_conf)
 EOF
@@ -1787,7 +1855,8 @@ EOF
        || [ "$ruta" = "/" ] || [ "$ruta" = "/vless" ] \
        || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(ws_ruta)" ] \
        || [ "$ruta" = "$(xh2_ruta)" ] \
-       || [ "$ruta" = "$(xless_ruta)" ]; then
+       || [ "$ruta" = "$(xless_ruta)" ] \
+       || [ "$ruta" = "$(wgws_ruta)" ]; then
         echo -e "${R}Ruta invalida o reservada.${N}"; pausa; return
     fi
     # Puerto del sitio TLS propio, solo si hace falta sitio.
@@ -1853,6 +1922,7 @@ EOF
     ws_interno=$(ws_conf | cut -d' ' -f2)
     xh2_interno=$(xh2_conf | cut -d' ' -f2)
     xless_interno=$(xless_conf | cut -d' ' -f2)
+    wgws_interno=$(wgws_conf | cut -d' ' -f2)
     read -r pv pm <<EOF
 $(xray_puertos)
 EOF
@@ -1860,6 +1930,7 @@ EOF
     ocupantes=$(puerto_ocupantes "$interno")
     if [ "$interno" = "$ws_interno" ] || [ "$interno" = "$xh2_interno" ] \
        || [ "$interno" = "$xless_interno" ] \
+       || [ "$interno" = "$wgws_interno" ] \
        || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ] \
        || { [ -n "$ocupantes" ] \
             && echo "$ocupantes" | grep -qvE 'meektls'; }; then
@@ -1868,6 +1939,7 @@ EOF
               || [ "$interno" = "$ws_interno" ] \
               || [ "$interno" = "$xh2_interno" ] \
               || [ "$interno" = "$xless_interno" ] \
+              || [ "$interno" = "$wgws_interno" ] \
               || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ]; do
             interno=$((interno + 1))
         done
@@ -2238,6 +2310,7 @@ server {
 $(xh2_location)
 $(meektls_location)
 $(xless_location)
+$(wgws_location)
     location / {
         return 404;
     }
@@ -2249,29 +2322,39 @@ EOF
     nginx -t >/dev/null 2>&1
 }
 
-# Sitio TLS propio compartido de MEEKTLS, XH2 y XLESS: solo
-# puede haber un default_server por puerto, asi que se escribe
-# uno solo (el de MEEKTLS si esta activo, si no el de XH2 y si
-# no el de XLESS) con las rutas de todos, y se retiran los
-# demas. Valida con nginx -t al final, ya con los archivos
-# ordenados. No recarga Nginx.
+# Sitio TLS propio compartido de MEEKTLS, XH2, XLESS y
+# WireGuard WS: solo puede haber un default_server por puerto,
+# asi que se escribe uno solo (el de MEEKTLS si esta activo, si
+# no el de XH2, si no el de XLESS y si no el de WireGuard WS)
+# con las rutas de todos, y se retiran los demas. Valida con
+# nginx -t al final, ya con los archivos ordenados. No recarga
+# Nginx.
 sitios_tls_propios_escribir() {
     if meektls_necesita_sitio_propio; then
         rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO" \
-              "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
+              "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO" \
+              "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
         meektls_sitio_propio_escribir sin-test || return 1
     elif xh2_necesita_sitio_propio; then
         rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" \
-              "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
+              "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO" \
+              "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
         xh2_sitio_propio_escribir sin-test || return 1
     elif xless_necesita_sitio_propio; then
         rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" \
-              "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+              "$XH2_SITIO" "$XH2_ACTIVO_SITIO" \
+              "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
         xless_sitio_propio_escribir sin-test || return 1
-    else
+    elif wgws_necesita_sitio_propio; then
         rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" \
               "$XH2_SITIO" "$XH2_ACTIVO_SITIO" \
               "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
+        wgws_sitio_propio_escribir sin-test || return 1
+    else
+        rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" \
+              "$XH2_SITIO" "$XH2_ACTIVO_SITIO" \
+              "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO" \
+              "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
     fi
     command -v nginx >/dev/null 2>&1 || return 0
     nginx -t >/dev/null 2>&1
@@ -2380,6 +2463,8 @@ xh2_respaldo_guardar() { # directorio
     [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
     [ -f "$XLESS_SITIO" ] && cp -a "$XLESS_SITIO" "$1/xlesssitio"
     [ -e "$XLESS_ACTIVO_SITIO" ] && touch "$1/xlessactivo"
+    [ -f "$WGWS_SITIO" ] && cp -a "$WGWS_SITIO" "$1/wgwssitio"
+    [ -e "$WGWS_ACTIVO_SITIO" ] && touch "$1/wgwsactivo"
     [ -f "$MEEKTLS_SITIO" ] && cp -a "$MEEKTLS_SITIO" "$1/meektlssitio"
     [ -e "$MEEKTLS_ACTIVO_SITIO" ] && touch "$1/meektlsactivo"
     [ -f "$WS_SITIO" ] && cp -a "$WS_SITIO" "$1/wssitio"
@@ -2407,6 +2492,13 @@ xh2_respaldo_restaurar() { # directorio
         else rm -f "$XLESS_ACTIVO_SITIO"; fi
     else
         rm -f "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/wgwssitio" ]; then
+        cp -a "$1/wgwssitio" "$WGWS_SITIO"
+        if [ -e "$1/wgwsactivo" ]; then ln -sf "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO";
+        else rm -f "$WGWS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
     fi
     if [ -f "$1/meektlssitio" ]; then
         cp -a "$1/meektlssitio" "$MEEKTLS_SITIO"
@@ -2456,7 +2548,7 @@ xh2_revertir() { # directorio_respaldo
 
 xh2_instalar() {
     local ruta0 interno0 activo0 propio0 ruta interno propio respaldo
-    local ocupantes defecto vp vd vt ws_interno meek_interno xless_interno pv pm
+    local ocupantes defecto vp vd vt ws_interno meek_interno xless_interno wgws_interno pv pm
     read -r ruta0 interno0 activo0 propio0 <<EOF
 $(xh2_conf)
 EOF
@@ -2476,7 +2568,8 @@ EOF
        || [ "$ruta" = "/" ] || [ "$ruta" = "/vless" ] \
        || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(ws_ruta)" ] \
        || [ "$ruta" = "$(meektls_ruta)" ] \
-       || [ "$ruta" = "$(xless_ruta)" ]; then
+       || [ "$ruta" = "$(xless_ruta)" ] \
+       || [ "$ruta" = "$(wgws_ruta)" ]; then
         echo -e "${R}Ruta invalida o reservada.${N}"; pausa; return
     fi
     # Puerto del sitio TLS propio, solo si hace falta sitio.
@@ -2547,6 +2640,7 @@ EOF
     ws_interno=$(ws_conf | cut -d' ' -f2)
     meek_interno=$(meektls_conf | cut -d' ' -f2)
     xless_interno=$(xless_conf | cut -d' ' -f2)
+    wgws_interno=$(wgws_conf | cut -d' ' -f2)
     read -r pv pm <<EOF
 $(xray_puertos)
 EOF
@@ -2554,6 +2648,7 @@ EOF
     ocupantes=$(puerto_ocupantes "$interno")
     if [ "$interno" = "$ws_interno" ] || [ "$interno" = "$meek_interno" ] \
        || [ "$interno" = "$xless_interno" ] \
+       || [ "$interno" = "$wgws_interno" ] \
        || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ] \
        || { [ -n "$ocupantes" ] \
             && echo "$ocupantes" | grep -qvE 'vpnpack-h2'; }; then
@@ -2562,6 +2657,7 @@ EOF
               || [ "$interno" = "$ws_interno" ] \
               || [ "$interno" = "$meek_interno" ] \
               || [ "$interno" = "$xless_interno" ] \
+              || [ "$interno" = "$wgws_interno" ] \
               || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ]; do
             interno=$((interno + 1))
         done
@@ -2908,6 +3004,7 @@ server {
 $(xless_location)
 $(meektls_location)
 $(xh2_location)
+$(wgws_location)
     location / {
         return 404;
     }
@@ -3129,6 +3226,8 @@ xless_respaldo_guardar() { # directorio
     [ -f "$XLESS_CONF" ] && cp -a "$XLESS_CONF" "$1/xlessconf"
     [ -f "$XLESS_SITIO" ] && cp -a "$XLESS_SITIO" "$1/xlesssitio"
     [ -e "$XLESS_ACTIVO_SITIO" ] && touch "$1/xlessactivo"
+    [ -f "$WGWS_SITIO" ] && cp -a "$WGWS_SITIO" "$1/wgwssitio"
+    [ -e "$WGWS_ACTIVO_SITIO" ] && touch "$1/wgwsactivo"
     [ -f "$MEEKTLS_SITIO" ] && cp -a "$MEEKTLS_SITIO" "$1/meektlssitio"
     [ -e "$MEEKTLS_ACTIVO_SITIO" ] && touch "$1/meektlsactivo"
     [ -f "$XH2_SITIO" ] && cp -a "$XH2_SITIO" "$1/xh2sitio"
@@ -3151,6 +3250,13 @@ xless_respaldo_restaurar() { # directorio
         else rm -f "$XLESS_ACTIVO_SITIO"; fi
     else
         rm -f "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/wgwssitio" ]; then
+        cp -a "$1/wgwssitio" "$WGWS_SITIO"
+        if [ -e "$1/wgwsactivo" ]; then ln -sf "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO";
+        else rm -f "$WGWS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
     fi
     if [ -f "$1/meektlssitio" ]; then
         cp -a "$1/meektlssitio" "$MEEKTLS_SITIO"
@@ -3207,7 +3313,7 @@ xless_revertir() { # directorio_respaldo
 
 xless_instalar() {
     local ruta0 interno0 activo0 propio0 tls0 ruta interno propio tls respaldo
-    local ocupantes defecto vp vd vt ws_interno meek_interno xh2_interno pv pm
+    local ocupantes defecto vp vd vt ws_interno meek_interno xh2_interno wgws_interno pv pm
     read -r ruta0 interno0 activo0 propio0 tls0 <<EOF
 $(xless_conf)
 EOF
@@ -3225,7 +3331,8 @@ EOF
        || [ "$ruta" = "/" ] || [ "$ruta" = "/vless" ] \
        || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(ws_ruta)" ] \
        || [ "$ruta" = "$(meektls_ruta)" ] \
-       || [ "$ruta" = "$(xh2_ruta)" ]; then
+       || [ "$ruta" = "$(xh2_ruta)" ] \
+       || [ "$ruta" = "$(wgws_ruta)" ]; then
         echo -e "${R}Ruta invalida o reservada.${N}"; pausa; return
     fi
     if [ -e "$NGINX_ACTIVO" ]; then
@@ -3346,6 +3453,7 @@ EOF
     ws_interno=$(ws_conf | cut -d' ' -f2)
     meek_interno=$(meektls_conf | cut -d' ' -f2)
     xh2_interno=$(xh2_conf | cut -d' ' -f2)
+    wgws_interno=$(wgws_conf | cut -d' ' -f2)
     read -r pv pm <<EOF
 $(xray_puertos)
 EOF
@@ -3353,6 +3461,7 @@ EOF
     ocupantes=$(puerto_ocupantes "$interno")
     if [ "$interno" = "$ws_interno" ] || [ "$interno" = "$meek_interno" ] \
        || [ "$interno" = "$xh2_interno" ] \
+       || [ "$interno" = "$wgws_interno" ] \
        || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ] \
        || { [ -n "$ocupantes" ] \
             && echo "$ocupantes" | grep -qvE 'xless'; }; then
@@ -3361,6 +3470,7 @@ EOF
               || [ "$interno" = "$ws_interno" ] \
               || [ "$interno" = "$meek_interno" ] \
               || [ "$interno" = "$xh2_interno" ] \
+              || [ "$interno" = "$wgws_interno" ] \
               || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ]; do
             interno=$((interno + 1))
         done
@@ -3492,6 +3602,1076 @@ proto_xless() {
             5) xless_ver_enlace;;   6) xless_limpiar_vencidos;;
             7|9) xless_instalar;;
             8) xless_desactivar;;
+            0) return;;
+        esac
+    done
+}
+
+# ---------------- WireGuard WS detras de Nginx ----------------
+# WireGuard real (interfaz $WG_IFACE, 10.66.0.1/24) alcanzado
+# por websocket: el puente Go propio escucha SOLO en 127.0.0.1
+# (interno, defecto 10007) y Nginx es la puerta publica por una
+# ruta propia (defecto /wg) con token secreto en
+# X-VPNPACK-Token; cada trama binaria es un paquete WG y el
+# puente lo releva por UDP local a 127.0.0.1:<puerto WG>
+# (defecto 51820). En el 443 conviven SSL por SNI, V2Ray,
+# WebSocket, MEEKTLS, XH2, XLESS y WireGuard WS separados por
+# SNI/ruta: con V2Ray+TLS la ruta va en el sitio del dominio,
+# con MEEKTLS/XH2/XLESS en su sitio TLS propio compartido y si
+# no en sitio TLS propio con certificado autofirmado y
+# server_name _ (SNI y Host libres). Ademas la ruta va en los
+# sitios en claro que ya existan (V2Ray sin TLS y WebSocket).
+# El puerto UDP de WireGuard NO se abre al publico: solo lo usa
+# el puente en local y PostUp deja una regla INPUT que descarta
+# ese UDP si no entra por lo. NAT MASQUERADE de 10.66.0.0/24 por
+# la interfaz de salida e ip_forward=1 (sysctl.d + PostUp); al
+# desactivar se revierten (PostDown quita NAT/FORWARD/INPUT y
+# ip_forward vuelve al valor anterior guardado).
+# Peers en $WGWS_DB (nombre:ip:privada:publica:vence, 600): la
+# privada solo se muestra al crear y en Ver config. Llaves del
+# servidor en $WGWS_SERVER_PRIV/$WGWS_SERVER_PUB (600) y token
+# en $WGWS_TOKEN (600): reinstalar conserva llaves, peers y
+# token. Registro: $WGWS_CONF -> "ruta interno activo propio wg"
+# (propio = puerto del sitio TLS propio, 0 = va en otro sitio;
+#  wg = puerto UDP local de WireGuard)
+wgws_conf() {
+    local ruta="" interno="" activo="" propio="" wg=""
+    if [ -f "$WGWS_CONF" ]; then
+        read -r ruta interno activo propio wg < "$WGWS_CONF" 2>/dev/null
+    fi
+    case "$ruta" in /*) ;; *) ruta="/wg" ;; esac
+    case "$interno" in ''|*[!0-9]*) interno=10007 ;; esac
+    case "$activo" in 1) ;; *) activo=0 ;; esac
+    case "$propio" in ''|*[!0-9]*) propio=0 ;; esac
+    case "$wg" in ''|*[!0-9]*) wg=51820 ;; esac
+    echo "$ruta $interno $activo $propio $wg"
+}
+
+wgws_activo() {
+    local ruta interno activo propio wg
+    read -r ruta interno activo propio wg <<EOF
+$(wgws_conf)
+EOF
+    [ "$activo" = "1" ]
+}
+
+wgws_ruta() {
+    local ruta interno activo propio wg
+    read -r ruta interno activo propio wg <<EOF
+$(wgws_conf)
+EOF
+    echo "$ruta"
+}
+
+wgws_puerto_wg() {
+    local ruta interno activo propio wg
+    read -r ruta interno activo propio wg <<EOF
+$(wgws_conf)
+EOF
+    echo "$wg"
+}
+
+# Puerto del sitio TLS propio segun el estado actual. Se mueve
+# solo si su puerto lo tomo el stream SSL, el sitio en claro de
+# WebSocket o de V2Ray, CheckUser (8443 fijo) o el TLS directo
+# de XLESS.
+wgws_puerto_propio() {
+    local ruta interno activo propio wg vp vd vt
+    read -r ruta interno activo propio wg <<EOF
+$(wgws_conf)
+EOF
+    [ "$propio" -gt 0 ] || propio=443
+    if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
+        propio=8443
+    fi
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if [ "$vt" != "1" ] && [ "$propio" = "$vp" ]; then
+            propio=8443
+        fi
+    fi
+    if ws_necesita_sitio_propio && [ "$propio" = "$(ws_puerto_propio)" ]; then
+        if [ "$propio" = "8443" ]; then propio=8444; else propio=8443; fi
+    fi
+    if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
+        propio=8444
+    fi
+    if [ "$propio" = "8443" ] && checkuser_activo; then
+        propio=8444
+    fi
+    if xless_activo && [ "$(xless_puerto_tls)" -gt 0 ] \
+       && [ "$propio" = "$(xless_puerto_tls)" ]; then
+        if [ "$propio" = "8443" ] || [ "$propio" = "8444" ]; then
+            propio=8445
+        else
+            propio=8443
+            checkuser_activo && propio=8444
+        fi
+    fi
+    echo "$propio"
+}
+
+# 0 si hace falta sitio TLS propio: sobra cuando la ruta ya
+# entra por el sitio TLS de V2Ray o por el sitio TLS propio
+# compartido de MEEKTLS/XH2/XLESS (que tambien lleva esta ruta).
+wgws_necesita_sitio_propio() {
+    local vp vd vt
+    wgws_activo || return 1
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        [ "$vt" = "1" ] && return 1
+    fi
+    meektls_activo && return 1
+    xh2_activo && return 1
+    xless_activo && return 1
+    return 0
+}
+
+# Puerto publico principal por donde entra la ruta websocket
+# (para estado y config de la app).
+wgws_puerto_publico() {
+    local vp vd vt
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if [ "$vt" = "1" ]; then
+            case "$vp" in ''|*[!0-9]*) ;; *) echo "$vp"; return ;; esac
+        fi
+    fi
+    if meektls_activo; then
+        meektls_puerto_publico
+        return
+    fi
+    if xh2_activo; then
+        xh2_puerto_publico
+        return
+    fi
+    if xless_activo; then
+        xless_puerto_publico
+        return
+    fi
+    wgws_puerto_propio
+}
+
+# Bloque location de la ruta para meter en un sitio Nginx.
+# Vacio si WireGuard WS esta desactivado. Upgrade websocket tal
+# cual, token y X-Real-IP para el puente.
+wgws_location() {
+    local ruta interno activo propio wg
+    read -r ruta interno activo propio wg <<EOF
+$(wgws_conf)
+EOF
+    [ "$activo" = "1" ] || return 0
+    cat <<EOF
+    location = $ruta {
+        proxy_pass http://127.0.0.1:$interno;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-VPNPACK-Token \$http_x_vpnpack_token;
+        client_max_body_size 0;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+EOF
+}
+
+# Certificado autofirmado del sitio TLS propio (SNI libre).
+wgws_cert_asegurar() {
+    mkdir -p "$CONF"
+    if [ ! -f "$WGWS_PEM" ]; then
+        command -v openssl >/dev/null 2>&1 || return 1
+        openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+            -keyout "$WGWS_PEM" -out "$WGWS_PEM" \
+            -subj "/CN=$MARCA" 2>/dev/null || return 1
+    fi
+    chmod 600 "$WGWS_PEM"
+}
+
+# Escribe o retira el sitio TLS propio segun el estado.
+# server_name _ + default_server + http2: cualquier SNI y
+# cualquier Host entran. No recarga Nginx; con "sin-test" no
+# valida (lo hace sitios_tls_propios_escribir).
+wgws_sitio_propio_escribir() {
+    local propio
+    if ! wgws_necesita_sitio_propio; then
+        rm -f "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
+        return 0
+    fi
+    wgws_cert_asegurar || return 1
+    propio=$(wgws_puerto_propio)
+    mkdir -p "$(dirname "$WGWS_SITIO")" "$(dirname "$WGWS_ACTIVO_SITIO")"
+    cat > "$WGWS_SITIO.tmp" <<EOF
+# $MARCA - WireGuard WS detras de Nginx (TLS, SNI y Host libres)
+server {
+    listen $propio ssl http2 default_server;
+    server_name _;
+    ssl_certificate $WGWS_PEM;
+    ssl_certificate_key $WGWS_PEM;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+$(wgws_location)
+$(meektls_location)
+$(xh2_location)
+$(xless_location)
+    location / {
+        return 404;
+    }
+}
+EOF
+    mv "$WGWS_SITIO.tmp" "$WGWS_SITIO"
+    ln -sf "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
+    [ "${1:-}" = "sin-test" ] && return 0
+    nginx -t >/dev/null 2>&1
+}
+
+# Aplica la ruta en Nginx: sitio de V2Ray (si existe), sitio en
+# claro de WebSocket, sitio TLS propio compartido y stream
+# SSL; valida con nginx -t. No recarga.
+wgws_nginx_aplicar() {
+    local vp vd vt
+    if [ -e "$NGINX_ACTIVO" ] && [ -f "$NGINXV" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        nginx_v2ray_escribir "$vp" "$vd" "$vt" || return 1
+    fi
+    ws_sitio_propio_escribir || return 1
+    sitios_tls_propios_escribir || return 1
+    ssl_stream_escribir
+    nginx -t >/dev/null 2>&1
+}
+
+wgws_token_asegurar() {
+    mkdir -p "$CONF"
+    if [ ! -s "$WGWS_TOKEN" ]; then
+        if command -v openssl >/dev/null 2>&1; then
+            openssl rand -hex 24 > "$WGWS_TOKEN"
+        else
+            head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$WGWS_TOKEN"
+            echo >> "$WGWS_TOKEN"
+        fi
+    fi
+    chmod 600 "$WGWS_TOKEN"
+}
+
+# Llaves del servidor: se generan una vez y se conservan al
+# reinstalar (los peers ya entregados siguen sirviendo).
+wgws_llaves_asegurar() {
+    mkdir -p "$CONF"
+    command -v wg >/dev/null 2>&1 || return 1
+    if [ ! -s "$WGWS_SERVER_PRIV" ]; then
+        ( umask 077; wg genkey > "$WGWS_SERVER_PRIV" ) || return 1
+    fi
+    chmod 600 "$WGWS_SERVER_PRIV"
+    if [ ! -s "$WGWS_SERVER_PUB" ]; then
+        wg pubkey < "$WGWS_SERVER_PRIV" > "$WGWS_SERVER_PUB" || return 1
+    fi
+    chmod 600 "$WGWS_SERVER_PUB"
+}
+
+wgws_interfaz_arriba() {
+    ip link show "$WG_IFACE" >/dev/null 2>&1
+}
+
+# Interfaz de salida para el NAT (ruta por defecto).
+wgws_salida() {
+    local salida
+    salida=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+    echo "${salida:-eth0}"
+}
+
+# Regenera /etc/wireguard/wg-vpnpack.conf (600) desde las
+# llaves del servidor y los peers vigentes de la DB. $1 puerto
+# UDP local (defecto el guardado). PostUp/PostDown llevan el
+# NAT, el FORWARD y el cierre del UDP publico; wg-quick los
+# ejecuta al subir/bajar y asi se revierten solos.
+wgws_generar_conf() {
+    local puerto="${1:-$(wgws_puerto_wg)}" salida priv
+    local nombre ip privada publica vence hoy
+    wgws_llaves_asegurar || return 1
+    priv=$(cat "$WGWS_SERVER_PRIV")
+    salida=$(wgws_salida)
+    hoy=$(date +%F)
+    mkdir -p "$(dirname "$WG_CONF_FILE")" "$CONF"
+    touch "$WGWS_DB"; chmod 600 "$WGWS_DB"
+    ( umask 077; cat > "$WG_CONF_FILE" <<EOF
+# $MARCA - WireGuard WS (solo lo alcanza el puente en local)
+[Interface]
+Address = 10.66.0.1/24
+ListenPort = $puerto
+PrivateKey = $priv
+PostUp = sysctl -w net.ipv4.ip_forward=1 >/dev/null; iptables -w -t nat -C POSTROUTING -s 10.66.0.0/24 -o $salida -j MASQUERADE 2>/dev/null || iptables -w -t nat -A POSTROUTING -s 10.66.0.0/24 -o $salida -j MASQUERADE; iptables -w -C FORWARD -i $WG_IFACE -j ACCEPT 2>/dev/null || iptables -w -A FORWARD -i $WG_IFACE -j ACCEPT; iptables -w -C FORWARD -o $WG_IFACE -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -w -A FORWARD -o $WG_IFACE -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -w -C INPUT -p udp --dport $puerto ! -i lo -j DROP 2>/dev/null || iptables -w -I INPUT 1 -p udp --dport $puerto ! -i lo -j DROP
+PostDown = iptables -w -t nat -D POSTROUTING -s 10.66.0.0/24 -o $salida -j MASQUERADE 2>/dev/null || true; iptables -w -D FORWARD -i $WG_IFACE -j ACCEPT 2>/dev/null || true; iptables -w -D FORWARD -o $WG_IFACE -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true; iptables -w -D INPUT -p udp --dport $puerto ! -i lo -j DROP 2>/dev/null || true
+EOF
+    )
+    while IFS=: read -r nombre ip privada publica vence; do
+        [ -n "$nombre" ] && [ -n "$publica" ] && [ -n "$ip" ] || continue
+        if [ "$vence" \> "$hoy" ] || [ "$vence" = "$hoy" ]; then
+            cat >> "$WG_CONF_FILE" <<EOF
+
+# $nombre (vence $vence)
+[Peer]
+PublicKey = $publica
+AllowedIPs = $ip/32
+EOF
+        fi
+    done < "$WGWS_DB"
+    chmod 600 "$WG_CONF_FILE"
+}
+
+# ip_forward=1 persistente, guardando el valor anterior la
+# primera vez para poder revertirlo al desactivar.
+wgws_ipforward_aplicar() {
+    mkdir -p "$CONF"
+    if [ ! -f "$WGWS_IPFORWARD_PREV" ]; then
+        sysctl -n net.ipv4.ip_forward > "$WGWS_IPFORWARD_PREV" 2>/dev/null \
+            || echo 0 > "$WGWS_IPFORWARD_PREV"
+        chmod 600 "$WGWS_IPFORWARD_PREV"
+    fi
+    echo "net.ipv4.ip_forward = 1" > "$WGWS_SYSCTL"
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
+}
+
+# Revierte ip_forward al valor guardado y retira el sysctl.d.
+wgws_ipforward_revertir() {
+    local prev=""
+    [ -f "$WGWS_IPFORWARD_PREV" ] && prev=$(cat "$WGWS_IPFORWARD_PREV")
+    case "$prev" in 0|1)
+        sysctl -w "net.ipv4.ip_forward=$prev" >/dev/null 2>&1 ;;
+    esac
+    rm -f "$WGWS_IPFORWARD_PREV" "$WGWS_SYSCTL"
+}
+
+# Quita de la interfaz en vivo los peers vencidos y regenera
+# la config (la DB conserva la fila para poder renovar).
+wgws_quitar_vencidos_interfaz() {
+    local nombre ip privada publica vence hoy
+    hoy=$(date +%F)
+    mkdir -p "$CONF"; touch "$WGWS_DB"; chmod 600 "$WGWS_DB"
+    while IFS=: read -r nombre ip privada publica vence; do
+        [ -n "$nombre" ] && [ -n "$publica" ] || continue
+        if [ "$vence" \< "$hoy" ] && wgws_interfaz_arriba; then
+            wg set "$WG_IFACE" peer "$publica" remove 2>/dev/null
+        fi
+    done < "$WGWS_DB"
+    [ -s "$WGWS_SERVER_PRIV" ] && wgws_generar_conf
+    return 0
+}
+
+# Explica por donde entra la ruta segun el estado actual, con
+# la salvedad de convivencia del 443 (ssl_preread por SNI).
+wgws_explicar_entrada() {
+    local vp vd vt ruta
+    ruta=$(wgws_ruta)
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+        if [ "$vt" = "1" ] && [ "$vd" != "-" ]; then
+            echo "Entrada websocket: Nginx :$vp con TLS (dominio $vd), ruta $ruta."
+            echo "SNI y Host libres: pon el que quieras (IP o dominio,"
+            echo "tambien Cloudflare); el servidor no exige ninguno."
+            if ssl_activo && [ "$(ssl_puerto_publico)" = "$vp" ]; then
+                echo "Ojo, convivencia en el :$vp: el SNI $vd entra a Nginx"
+                echo "(V2Ray, WebSocket, MEEKTLS, XH2, XLESS y WireGuard WS)"
+                echo "y cualquier otro SNI va a SSH por SSL. En ese puerto"
+                echo "usa SNI $vd; el Host sigue siendo libre."
+            fi
+        elif meektls_activo; then
+            echo "Entrada websocket: Nginx :$(meektls_puerto_publico) con TLS"
+            echo "(sitio propio de MEEKTLS, certificado autofirmado,"
+            echo "server_name _), ruta $ruta. SNI y Host libres."
+        elif xh2_activo; then
+            echo "Entrada websocket: Nginx :$(xh2_puerto_publico) con TLS"
+            echo "(sitio propio de XH2, certificado autofirmado,"
+            echo "server_name _), ruta $ruta. SNI y Host libres."
+        elif xless_activo; then
+            echo "Entrada websocket: Nginx :$(xless_puerto_publico) con TLS"
+            echo "(sitio propio de XLESS, certificado autofirmado,"
+            echo "server_name _), ruta $ruta. SNI y Host libres."
+        else
+            echo "Entrada websocket: Nginx :$(wgws_puerto_propio) con TLS"
+            echo "(certificado autofirmado, server_name _), ruta $ruta."
+            echo "SNI y Host libres: pon el que quieras (IP o dominio,"
+            echo "tambien Cloudflare); el servidor acepta cualquiera."
+        fi
+        if [ "$vt" != "1" ]; then
+            echo "Tambien entra en claro por el sitio de V2Ray en :$vp,"
+            echo "misma ruta (sin TLS)."
+        fi
+    elif meektls_activo; then
+        echo "Entrada websocket: Nginx :$(meektls_puerto_publico) con TLS"
+        echo "(sitio propio de MEEKTLS, server_name _), ruta $ruta."
+        echo "SNI y Host libres."
+    elif xh2_activo; then
+        echo "Entrada websocket: Nginx :$(xh2_puerto_publico) con TLS"
+        echo "(sitio propio de XH2, server_name _), ruta $ruta."
+        echo "SNI y Host libres."
+    elif xless_activo; then
+        echo "Entrada websocket: Nginx :$(xless_puerto_publico) con TLS"
+        echo "(sitio propio de XLESS, server_name _), ruta $ruta."
+        echo "SNI y Host libres."
+    else
+        echo "Entrada websocket: Nginx :$(wgws_puerto_propio) con TLS"
+        echo "(certificado autofirmado, server_name _), ruta $ruta."
+        echo "SNI y Host libres: pon el que quieras (IP o dominio,"
+        echo "tambien Cloudflare); el servidor acepta cualquiera."
+        if ssl_activo; then
+            echo "El :$(ssl_puerto_publico) lo usa SSH por SSL (ahi el SNI libre"
+            echo "va a SSH); por eso WireGuard WS tiene su propio puerto TLS."
+        fi
+    fi
+    if ws_necesita_sitio_propio; then
+        echo "Tambien entra en claro por el sitio de WebSocket en"
+        echo ":$(ws_puerto_propio), misma ruta (sin TLS)."
+    fi
+    echo "WireGuard escucha solo en local (UDP $(wgws_puerto_wg), sin"
+    echo "abrir al publico): el puente le pasa los paquetes."
+}
+
+# Datos de la ruta para la app (solo se muestran en pantalla
+# del servidor; el token no sale de aqui ni va al repo).
+wgws_mostrar_datos() {
+    local token
+    wgws_token_asegurar
+    token=$(cat "$WGWS_TOKEN")
+    echo
+    echo -e "${B}Datos para la app (WireGuard WS):${N}"
+    if wgws_activo; then
+        echo "Estado: activado"
+    else
+        echo "Estado: desactivado (usa Instalar/activar)"
+    fi
+    echo "Servidor: $(ip_publica)  Puerto: $(wgws_puerto_publico)"
+    echo "Ruta: $(wgws_ruta)  Token: $token"
+    echo "SNI y Host: libres (el que quieras). Sin payload."
+    echo "El token es secreto, no lo compartas."
+}
+
+wgws_buscar() { # nombre -> linea del registro o vacio
+    mkdir -p "$CONF"; touch "$WGWS_DB"; chmod 600 "$WGWS_DB"
+    grep "^$1:" "$WGWS_DB" 2>/dev/null | head -1
+}
+
+wgws_guardar() { # nombre ip privada publica vence
+    mkdir -p "$CONF"; touch "$WGWS_DB"
+    grep -v "^$1:" "$WGWS_DB" > "$WGWS_DB.tmp" 2>/dev/null
+    mv "$WGWS_DB.tmp" "$WGWS_DB"
+    echo "$1:$2:$3:$4:$5" >> "$WGWS_DB"
+    chmod 600 "$WGWS_DB"
+}
+
+# Config completa de un peer para la app. La privada solo se
+# muestra aqui (al crear y en Ver config), nunca al listar.
+wgws_mostrar_config() { # nombre ip privada vence
+    local nombre="$1" ip="$2" privada="$3" vence="$4"
+    local token servidor
+    wgws_token_asegurar
+    token=$(cat "$WGWS_TOKEN")
+    servidor=$(ip_publica)
+    echo
+    echo -e "${B}Config para la app (WireGuard WS) - $nombre${N}"
+    echo "Vence: $vence"
+    echo "Servidor: $servidor  Puerto: $(wgws_puerto_publico)"
+    echo "Ruta: $(wgws_ruta)  Token: $token"
+    echo "SNI y Host: libres. Sin payload."
+    echo
+    echo "[Interface]"
+    echo "PrivateKey = $privada"
+    echo "Address = $ip/32"
+    echo "DNS = 1.1.1.1"
+    echo "MTU = 1280"
+    echo
+    echo "[Peer]"
+    echo "PublicKey = $(cat "$WGWS_SERVER_PUB" 2>/dev/null)"
+    echo "AllowedIPs = 0.0.0.0/0"
+    echo "PersistentKeepalive = 25"
+    echo
+    echo "Sin Endpoint UDP: en modo WireGuard WS la app manda los"
+    echo "paquetes por el websocket (servidor/puerto/ruta/token)."
+    echo "La llave privada y el token son secretos."
+}
+
+wgws_crear() {
+    local nombre dias vence privada publica ip i
+    if ! command -v wg >/dev/null 2>&1; then
+        echo -e "${R}Falta wireguard-tools: usa Instalar/activar primero.${N}"
+        pausa; return
+    fi
+    read -rp "Nombre del peer: " nombre
+    if ! echo "$nombre" | grep -qE '^[A-Za-z0-9_.-]+$'; then
+        echo -e "${R}Nombre invalido (letras, numeros, _ . -).${N}"; pausa; return
+    fi
+    if [ -n "$(wgws_buscar "$nombre")" ]; then
+        echo -e "${R}Ya existe ese peer.${N}"; pausa; return
+    fi
+    read -rp "Dias de vigencia [30]: " dias; dias="${dias:-30}"
+    case "$dias" in ''|*[!0-9]*|0) echo -e "${R}Dias invalidos.${N}"; pausa; return ;; esac
+    # Primera IP libre de 10.66.0.2 a 10.66.0.254.
+    ip=""
+    for i in $(seq 2 254); do
+        if ! grep -q ":10.66.0.$i:" "$WGWS_DB" 2>/dev/null; then
+            ip="10.66.0.$i"; break
+        fi
+    done
+    if [ -z "$ip" ]; then
+        echo -e "${R}Sin IPs libres en 10.66.0.0/24.${N}"; pausa; return
+    fi
+    privada=$(wg genkey) || { pausa; return; }
+    publica=$(echo "$privada" | wg pubkey) || { pausa; return; }
+    vence=$(date -d "+$dias days" +%F)
+    wgws_llaves_asegurar || { pausa; return; }
+    wgws_guardar "$nombre" "$ip" "$privada" "$publica" "$vence"
+    wgws_generar_conf
+    if wgws_interfaz_arriba; then
+        if ! wg set "$WG_IFACE" peer "$publica" allowed-ips "$ip/32"; then
+            grep -v "^$nombre:" "$WGWS_DB" > "$WGWS_DB.tmp" 2>/dev/null
+            mv "$WGWS_DB.tmp" "$WGWS_DB"; chmod 600 "$WGWS_DB"
+            wgws_generar_conf
+            echo -e "${R}No se pudo agregar el peer a la interfaz.${N}"
+            pausa; return
+        fi
+    fi
+    echo -e "${V}Creado:${N} $nombre  $ip  vence $vence"
+    wgws_mostrar_config "$nombre" "$ip" "$privada" "$vence"
+    wgws_activo || echo -e "${A}WireGuard WS esta desactivado: usa Instalar/activar.${N}"
+    pausa
+}
+
+wgws_borrar() {
+    local nombre linea ip privada publica vence
+    read -rp "Peer a borrar: " nombre
+    linea=$(wgws_buscar "$nombre")
+    if [ -z "$linea" ]; then
+        echo -e "${R}No existe.${N}"; pausa; return
+    fi
+    ip=$(echo "$linea" | cut -d: -f2)
+    publica=$(echo "$linea" | cut -d: -f4)
+    grep -v "^$nombre:" "$WGWS_DB" > "$WGWS_DB.tmp" 2>/dev/null
+    mv "$WGWS_DB.tmp" "$WGWS_DB"; chmod 600 "$WGWS_DB"
+    if wgws_interfaz_arriba && [ -n "$publica" ]; then
+        wg set "$WG_IFACE" peer "$publica" remove 2>/dev/null
+    fi
+    [ -s "$WGWS_SERVER_PRIV" ] && wgws_generar_conf
+    echo -e "${V}Borrado $nombre${N} ($ip queda libre)"
+    pausa
+}
+
+wgws_listar() {
+    local nombre ip privada publica vence hoy estado
+    hoy=$(date +%F)
+    # Al listar, los vencidos salen de la interfaz en vivo.
+    wgws_quitar_vencidos_interfaz
+    printf "${B}%-16s %-12s %-12s %s${N}\n" "Peer" "IP" "Vence" "Estado"
+    while IFS=: read -r nombre ip privada publica vence; do
+        [ -n "$nombre" ] || continue
+        if [ "$vence" \> "$hoy" ] || [ "$vence" = "$hoy" ]; then estado="vigente"; else estado="vencido"; fi
+        printf "%-16s %-12s %-12s %s\n" "$nombre" "$ip" "$vence" "$estado"
+    done < "$WGWS_DB"
+    pausa
+}
+
+wgws_renovar() {
+    local nombre dias linea ip privada publica vence base hoy nuevo
+    read -rp "Peer: " nombre
+    linea=$(wgws_buscar "$nombre")
+    if [ -z "$linea" ]; then echo -e "${R}No existe.${N}"; pausa; return; fi
+    ip=$(echo "$linea" | cut -d: -f2)
+    privada=$(echo "$linea" | cut -d: -f3)
+    publica=$(echo "$linea" | cut -d: -f4)
+    vence=$(echo "$linea" | cut -d: -f5)
+    read -rp "Dias a extender [30]: " dias; dias="${dias:-30}"
+    case "$dias" in ''|*[!0-9]*|0) echo -e "${R}Dias invalidos.${N}"; pausa; return ;; esac
+    hoy=$(date +%F)
+    if [ "$vence" \> "$hoy" ]; then base="$vence"; else base="$hoy"; fi
+    nuevo=$(date -d "$base +$dias days" +%F)
+    wgws_guardar "$nombre" "$ip" "$privada" "$publica" "$nuevo"
+    [ -s "$WGWS_SERVER_PRIV" ] && wgws_generar_conf
+    if wgws_interfaz_arriba; then
+        wg set "$WG_IFACE" peer "$publica" allowed-ips "$ip/32" 2>/dev/null
+    fi
+    echo -e "${V}Renovado:${N} $nombre vence $nuevo"
+    pausa
+}
+
+wgws_ver_config() {
+    local nombre linea ip privada vence
+    read -rp "Peer: " nombre
+    linea=$(wgws_buscar "$nombre")
+    if [ -z "$linea" ]; then echo -e "${R}No existe.${N}"; pausa; return; fi
+    ip=$(echo "$linea" | cut -d: -f2)
+    privada=$(echo "$linea" | cut -d: -f3)
+    vence=$(echo "$linea" | cut -d: -f5)
+    wgws_llaves_asegurar
+    wgws_mostrar_config "$nombre" "$ip" "$privada" "$vence"
+    pausa
+}
+
+wgws_limpiar_vencidos() {
+    local nombre ip privada publica vence hoy n=0
+    hoy=$(date +%F)
+    wgws_quitar_vencidos_interfaz
+    mkdir -p "$CONF"; touch "$WGWS_DB"
+    : > "$WGWS_DB.tmp"
+    while IFS=: read -r nombre ip privada publica vence; do
+        [ -n "$nombre" ] || continue
+        if [ "$vence" \> "$hoy" ] || [ "$vence" = "$hoy" ]; then
+            echo "$nombre:$ip:$privada:$publica:$vence" >> "$WGWS_DB.tmp"
+        else
+            echo "Eliminado vencido: $nombre"; n=$((n + 1))
+        fi
+    done < "$WGWS_DB"
+    mv "$WGWS_DB.tmp" "$WGWS_DB"; chmod 600 "$WGWS_DB"
+    [ -s "$WGWS_SERVER_PRIV" ] && wgws_generar_conf
+    echo -e "${V}Listo, $n vencido(s) eliminado(s).${N}"; pausa
+}
+
+wgws_respaldo_guardar() { # directorio
+    mkdir -p "$1"
+    [ -f "$WGWS_CONF" ] && cp -a "$WGWS_CONF" "$1/wgwsconf"
+    [ -f "$WGWS_SITIO" ] && cp -a "$WGWS_SITIO" "$1/wgwssitio"
+    [ -e "$WGWS_ACTIVO_SITIO" ] && touch "$1/wgwsactivo"
+    [ -f "$NGINX_SITIO" ] && cp -a "$NGINX_SITIO" "$1/v2sitio"
+    [ -e "$NGINX_ACTIVO" ] && touch "$1/v2activo"
+    [ -f "$WS_SITIO" ] && cp -a "$WS_SITIO" "$1/wssitio"
+    [ -e "$WS_ACTIVO_SITIO" ] && touch "$1/wsactivo"
+    [ -f "$MEEKTLS_SITIO" ] && cp -a "$MEEKTLS_SITIO" "$1/meektlssitio"
+    [ -e "$MEEKTLS_ACTIVO_SITIO" ] && touch "$1/meektlsactivo"
+    [ -f "$XH2_SITIO" ] && cp -a "$XH2_SITIO" "$1/xh2sitio"
+    [ -e "$XH2_ACTIVO_SITIO" ] && touch "$1/xh2activo"
+    [ -f "$XLESS_SITIO" ] && cp -a "$XLESS_SITIO" "$1/xlesssitio"
+    [ -e "$XLESS_ACTIVO_SITIO" ] && touch "$1/xlessactivo"
+    [ -f "$SSL_STREAM" ] && cp -a "$SSL_STREAM" "$1/stream"
+    [ -f "$WG_CONF_FILE" ] && cp -a "$WG_CONF_FILE" "$1/wgconf"
+    [ -f "$WGWS_DB" ] && cp -a "$WGWS_DB" "$1/wgwsdb"
+    [ -f "$WGWS_SYSCTL" ] && cp -a "$WGWS_SYSCTL" "$1/wgwssysctl"
+    [ -f "$WGWS_IPFORWARD_PREV" ] && cp -a "$WGWS_IPFORWARD_PREV" "$1/wgwsipfwd"
+    [ -f /etc/systemd/system/vpnpack-wgws.service ] \
+        && cp -a /etc/systemd/system/vpnpack-wgws.service "$1/wgwsservice"
+    return 0
+}
+
+wgws_respaldo_restaurar() { # directorio
+    if [ -f "$1/wgwsconf" ]; then cp -a "$1/wgwsconf" "$WGWS_CONF"; else rm -f "$WGWS_CONF"; fi
+    if [ -f "$1/wgwssitio" ]; then
+        cp -a "$1/wgwssitio" "$WGWS_SITIO"
+        if [ -e "$1/wgwsactivo" ]; then ln -sf "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO";
+        else rm -f "$WGWS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/v2sitio" ]; then
+        cp -a "$1/v2sitio" "$NGINX_SITIO"
+        if [ -e "$1/v2activo" ]; then ln -sf "$NGINX_SITIO" "$NGINX_ACTIVO";
+        else rm -f "$NGINX_ACTIVO"; fi
+    else
+        rm -f "$NGINX_SITIO" "$NGINX_ACTIVO"
+    fi
+    if [ -f "$1/wssitio" ]; then
+        cp -a "$1/wssitio" "$WS_SITIO"
+        if [ -e "$1/wsactivo" ]; then ln -sf "$WS_SITIO" "$WS_ACTIVO_SITIO";
+        else rm -f "$WS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/meektlssitio" ]; then
+        cp -a "$1/meektlssitio" "$MEEKTLS_SITIO"
+        if [ -e "$1/meektlsactivo" ]; then ln -sf "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO";
+        else rm -f "$MEEKTLS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/xh2sitio" ]; then
+        cp -a "$1/xh2sitio" "$XH2_SITIO"
+        if [ -e "$1/xh2activo" ]; then ln -sf "$XH2_SITIO" "$XH2_ACTIVO_SITIO";
+        else rm -f "$XH2_ACTIVO_SITIO"; fi
+    else
+        rm -f "$XH2_SITIO" "$XH2_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/xlesssitio" ]; then
+        cp -a "$1/xlesssitio" "$XLESS_SITIO"
+        if [ -e "$1/xlessactivo" ]; then ln -sf "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO";
+        else rm -f "$XLESS_ACTIVO_SITIO"; fi
+    else
+        rm -f "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
+    fi
+    if [ -f "$1/stream" ]; then cp -a "$1/stream" "$SSL_STREAM"; else rm -f "$SSL_STREAM"; fi
+    if [ -f "$1/wgconf" ]; then
+        mkdir -p "$(dirname "$WG_CONF_FILE")"
+        cp -a "$1/wgconf" "$WG_CONF_FILE"; chmod 600 "$WG_CONF_FILE"
+    else
+        rm -f "$WG_CONF_FILE"
+    fi
+    if [ -f "$1/wgwsdb" ]; then cp -a "$1/wgwsdb" "$WGWS_DB"; chmod 600 "$WGWS_DB"; fi
+    if [ -f "$1/wgwssysctl" ]; then cp -a "$1/wgwssysctl" "$WGWS_SYSCTL"; else rm -f "$WGWS_SYSCTL"; fi
+    if [ -f "$1/wgwsipfwd" ]; then cp -a "$1/wgwsipfwd" "$WGWS_IPFORWARD_PREV"; else rm -f "$WGWS_IPFORWARD_PREV"; fi
+    if [ -f "$1/wgwsservice" ]; then
+        cp -a "$1/wgwsservice" /etc/systemd/system/vpnpack-wgws.service
+    else
+        rm -f /etc/systemd/system/vpnpack-wgws.service
+    fi
+}
+
+# Revierte archivos y servicios. Usa WGWS_ESTABA (puente),
+# WGWS_WG_ESTABA (interfaz) y WGWS_NGINX_ESTABA del llamador.
+# Llaves, peers y token se conservan siempre.
+wgws_revertir() { # directorio_respaldo
+    local prev=""
+    [ -f "$WGWS_IPFORWARD_PREV" ] && prev=$(cat "$WGWS_IPFORWARD_PREV")
+    wgws_respaldo_restaurar "$1"
+    systemctl daemon-reload 2>/dev/null
+    if [ "${WGWS_WG_ESTABA:-0}" = "1" ]; then
+        systemctl restart "wg-quick@$WG_IFACE" 2>/dev/null
+    else
+        systemctl stop "wg-quick@$WG_IFACE" 2>/dev/null
+        # ip_forward vuelve al valor de antes de instalar.
+        case "$prev" in 0|1)
+            sysctl -w "net.ipv4.ip_forward=$prev" >/dev/null 2>&1 ;;
+        esac
+        rm -f "$WGWS_IPFORWARD_PREV" "$WGWS_SYSCTL"
+    fi
+    if [ "${WGWS_ESTABA:-0}" = "1" ]; then
+        systemctl restart vpnpack-wgws 2>/dev/null
+    else
+        systemctl stop vpnpack-wgws 2>/dev/null
+    fi
+    if [ "${WGWS_NGINX_ESTABA:-0}" = "1" ]; then
+        nginx -t >/dev/null 2>&1 && { systemctl reload nginx 2>/dev/null \
+            || systemctl restart nginx 2>/dev/null; }
+    else
+        systemctl stop nginx 2>/dev/null
+    fi
+}
+
+wgws_instalar() {
+    local ruta0 interno0 activo0 propio0 wg0 ruta interno propio wg respaldo
+    local ocupantes defecto vp vd vt ws_interno meek_interno xh2_interno
+    local xless_interno pv pm
+    read -r ruta0 interno0 activo0 propio0 wg0 <<EOF
+$(wgws_conf)
+EOF
+    echo -e "${B}WireGuard WS${N} (WireGuard real por websocket tras Nginx)"
+    echo "El puente escucha solo en 127.0.0.1 y Nginx abre la ruta"
+    echo "con token secreto; cada trama binaria es un paquete WG."
+    echo "WireGuard escucha solo en local: su UDP no se abre al"
+    echo "publico. Con V2Ray+TLS entra por su sitio; con"
+    echo "MEEKTLS/XH2/XLESS por su sitio TLS propio; si no, sitio"
+    echo "TLS propio con certificado autofirmado y server_name _."
+    echo
+    read -rp "Ruta propia [$ruta0]: " ruta
+    ruta="${ruta:-$ruta0}"
+    case "$ruta" in /*) ;; *) ruta="/$ruta" ;; esac
+    if ! echo "$ruta" | grep -qE '^/[A-Za-z0-9._~/-]+$' \
+       || [ "$ruta" = "/" ] || [ "$ruta" = "/vless" ] \
+       || [ "$ruta" = "/vmess" ] || [ "$ruta" = "$(ws_ruta)" ] \
+       || [ "$ruta" = "$(meektls_ruta)" ] \
+       || [ "$ruta" = "$(xh2_ruta)" ] \
+       || [ "$ruta" = "$(xless_ruta)" ]; then
+        echo -e "${R}Ruta invalida o reservada.${N}"; pausa; return
+    fi
+    if [ -e "$NGINX_ACTIVO" ]; then
+        read -r vp vd vt < "$NGINXV" 2>/dev/null
+    else
+        vp=""; vd="-"; vt=0
+    fi
+    # Puerto UDP local de WireGuard (no se abre al publico).
+    while true; do
+        read -rp "Puerto UDP local de WireGuard [$wg0]: " wg
+        wg="${wg:-$wg0}"
+        case "$wg" in ''|*[!0-9]*)
+            echo -e "${R}Puerto invalido.${N}"; continue ;;
+        esac
+        if [ "$wg" -lt 1 ] || [ "$wg" -gt 65535 ]; then
+            echo -e "${R}Ese puerto no sirve.${N}"; continue
+        fi
+        ocupantes=$(puerto_ocupantes_udp "$wg")
+        if [ -n "$ocupantes" ] \
+           && [ "$(wg show "$WG_IFACE" listen-port 2>/dev/null)" != "$wg" ]; then
+            echo -e "${A}El UDP $wg lo usa otro servicio; elige otro.${N}"
+            wg0="$wg"; continue
+        fi
+        break
+    done
+    # Puerto del sitio TLS propio, solo si hace falta sitio.
+    propio="$propio0"
+    if [ "$vt" = "1" ]; then
+        propio=0
+        echo "Con V2Ray+TLS la ruta va en el sitio del dominio (:$vp)."
+    elif meektls_activo; then
+        propio=0
+        echo "Con MEEKTLS la ruta va en su sitio TLS propio"
+        echo "(:$(meektls_puerto_publico), mismo 443 si lo tiene)."
+    elif xh2_activo; then
+        propio=0
+        echo "Con XH2 la ruta va en su sitio TLS propio"
+        echo "(:$(xh2_puerto_publico), mismo 443 si lo tiene)."
+    elif xless_activo; then
+        propio=0
+        echo "Con XLESS la ruta va en su sitio TLS propio"
+        echo "(:$(xless_puerto_publico), mismo 443 si lo tiene)."
+    else
+        defecto=$(wgws_puerto_propio)
+        while true; do
+            propio=$(preguntar_puerto "$defecto")
+            case "$propio" in ''|*[!0-9]*)
+                echo -e "${R}Puerto invalido.${N}"; continue ;;
+            esac
+            if [ "$propio" -lt 1 ] || [ "$propio" -gt 65535 ] \
+               || [ "$propio" = "22" ]; then
+                echo -e "${R}Ese puerto no sirve.${N}"; continue
+            fi
+            if ssl_activo && [ "$propio" = "$(ssl_puerto_publico)" ]; then
+                echo -e "${A}El puerto $propio lo usa SSH por SSL; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            if ws_necesita_sitio_propio \
+               && [ "$propio" = "$(ws_puerto_propio)" ]; then
+                echo -e "${A}El puerto $propio lo usa WebSocket en claro; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            if [ -e "$NGINX_ACTIVO" ] && [ "$propio" = "$vp" ]; then
+                echo -e "${A}El puerto $propio lo usa V2Ray en claro; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            if [ "$propio" = "$CHECKUSER_PUERTO" ] && checkuser_activo; then
+                echo -e "${A}El puerto $propio lo usa CheckUser; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            if xless_activo && [ "$(xless_puerto_tls)" -gt 0 ] \
+               && [ "$propio" = "$(xless_puerto_tls)" ]; then
+                echo -e "${A}El puerto $propio lo usa el TLS directo de XLESS; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            ocupantes=$(puerto_ocupantes "$propio")
+            if [ -n "$ocupantes" ] \
+               && echo "$ocupantes" | grep -qv nginx; then
+                echo -e "${A}El puerto $propio lo usa otro servicio; elige otro.${N}"
+                defecto="$propio"; continue
+            fi
+            break
+        done
+    fi
+
+    instalar_paquetes nginx openssl wireguard-tools iptables iproute2
+    if ! nginx_instalado; then
+        echo -e "${R}No se pudo instalar Nginx.${N}"; pausa; return
+    fi
+    if ! command -v wg >/dev/null 2>&1 \
+       || ! command -v wg-quick >/dev/null 2>&1 \
+       || ! command -v iptables >/dev/null 2>&1; then
+        echo -e "${R}No se pudo instalar wireguard-tools/iptables.${N}"
+        pausa; return
+    fi
+    if [ ! -x "$BASE/wgws" ]; then
+        echo -e "${R}Falta $BASE/wgws (binario Go); actualiza el script.${N}"
+        pausa; return
+    fi
+    # Modulo del kernel: en Ubuntu viene de serie; en algunos
+    # VPS (contenedores) no hay WireGuard y wg-quick fallara.
+    modprobe wireguard 2>/dev/null \
+        || echo -e "${A}Aviso: no se pudo cargar el modulo wireguard; si wg-quick falla, este VPS no lo soporta.${N}"
+
+    # Puerto interno libre (o el guardado si lo tiene el propio
+    # puente); sin pisar los internos de WebSocket, MEEKTLS,
+    # XH2, XLESS ni los de Xray.
+    ws_interno=$(ws_conf | cut -d' ' -f2)
+    meek_interno=$(meektls_conf | cut -d' ' -f2)
+    xh2_interno=$(xh2_conf | cut -d' ' -f2)
+    xless_interno=$(xless_conf | cut -d' ' -f2)
+    read -r pv pm <<EOF
+$(xray_puertos)
+EOF
+    interno="$interno0"
+    ocupantes=$(puerto_ocupantes "$interno")
+    if [ "$interno" = "$ws_interno" ] || [ "$interno" = "$meek_interno" ] \
+       || [ "$interno" = "$xh2_interno" ] \
+       || [ "$interno" = "$xless_interno" ] \
+       || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ] \
+       || { [ -n "$ocupantes" ] \
+            && echo "$ocupantes" | grep -qvE 'wgws'; }; then
+        interno=10007
+        while [ -n "$(puerto_ocupantes "$interno")" ] \
+              || [ "$interno" = "$ws_interno" ] \
+              || [ "$interno" = "$meek_interno" ] \
+              || [ "$interno" = "$xh2_interno" ] \
+              || [ "$interno" = "$xless_interno" ] \
+              || [ "$interno" = "$pv" ] || [ "$interno" = "$pm" ]; do
+            interno=$((interno + 1))
+        done
+    fi
+
+    mkdir -p "$CONF"
+    wgws_token_asegurar
+    touch "$WGWS_DB"; chmod 600 "$WGWS_DB"
+    if ! wgws_llaves_asegurar; then
+        echo -e "${R}No se pudieron generar las llaves del servidor.${N}"
+        pausa; return
+    fi
+    if ! wgws_cert_asegurar; then
+        echo -e "${R}No se pudo crear el certificado autofirmado.${N}"
+        pausa; return
+    fi
+
+    respaldo=$(mktemp -d)
+    wgws_respaldo_guardar "$respaldo"
+    WGWS_ESTABA=0; WGWS_WG_ESTABA=0; WGWS_NGINX_ESTABA=0
+    systemctl is-active --quiet vpnpack-wgws 2>/dev/null && WGWS_ESTABA=1
+    wgws_interfaz_arriba && WGWS_WG_ESTABA=1
+    systemctl is-active --quiet nginx 2>/dev/null && WGWS_NGINX_ESTABA=1
+
+    echo "$ruta $interno 1 $propio $wg" > "$WGWS_CONF"
+    if ! wgws_generar_conf "$wg"; then
+        echo -e "${R}No se pudo generar la config de WireGuard; revirtiendo.${N}"
+        wgws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+    wgws_ipforward_aplicar
+    cp "$BASE/wgws" /usr/local/bin/vpnpack-wgws
+    chmod +x /usr/local/bin/vpnpack-wgws
+    cat > /etc/systemd/system/vpnpack-wgws.service <<EOF
+[Unit]
+Description=WireGuard WS (puente websocket a WireGuard local)
+After=network.target wg-quick@$WG_IFACE.service
+Wants=wg-quick@$WG_IFACE.service
+[Service]
+ExecStart=/usr/local/bin/vpnpack-wgws --port $interno --ruta $ruta --token-file $WGWS_TOKEN --dest-port $wg --max-global 128 --max-ip 16
+Restart=always
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    if ! wgws_nginx_aplicar; then
+        echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+        wgws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    systemctl daemon-reload
+    systemctl enable "wg-quick@$WG_IFACE" >/dev/null 2>&1
+    systemctl restart "wg-quick@$WG_IFACE"
+    sleep 1
+    if ! wgws_interfaz_arriba \
+       || [ "$(wg show "$WG_IFACE" listen-port 2>/dev/null)" != "$wg" ]; then
+        echo -e "${R}WireGuard no arranco (modulo del kernel?); revirtiendo.${N}"
+        wgws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+    systemctl enable vpnpack-wgws >/dev/null 2>&1
+    systemctl restart vpnpack-wgws
+    sleep 1
+    if ! systemctl is-active --quiet vpnpack-wgws \
+       || [ -z "$(puerto_ocupantes "$interno")" ]; then
+        echo -e "${R}El puente WireGuard WS no arranco; revirtiendo.${N}"
+        wgws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+    systemctl enable nginx >/dev/null 2>&1
+    if [ "$WGWS_NGINX_ESTABA" = "1" ]; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx
+    else
+        systemctl start nginx
+    fi
+    if ! systemctl is-active --quiet nginx; then
+        echo -e "${R}Nginx no arranco; revirtiendo.${N}"
+        wgws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+
+    # Firewall: solo el puerto publico de Nginx. El UDP de
+    # WireGuard queda local a proposito: no abrir $wg/udp.
+    abrir_puerto "$(wgws_puerto_publico)/tcp"
+    rm -rf "$respaldo"
+    echo -e "${V}Listo: Nginx -> ruta $ruta -> puente 127.0.0.1:$interno -> WireGuard UDP 127.0.0.1:$wg${N}"
+    wgws_explicar_entrada
+    wgws_mostrar_datos
+    pausa
+}
+
+wgws_desactivar() {
+    local ruta interno activo propio wg respaldo
+    read -r ruta interno activo propio wg <<EOF
+$(wgws_conf)
+EOF
+    if [ "$activo" != "1" ] \
+       && ! systemctl is-active --quiet vpnpack-wgws 2>/dev/null \
+       && ! wgws_interfaz_arriba; then
+        echo -e "${A}WireGuard WS ya esta desactivado.${N}"; pausa; return
+    fi
+    respaldo=$(mktemp -d)
+    wgws_respaldo_guardar "$respaldo"
+    WGWS_ESTABA=0; WGWS_WG_ESTABA=0; WGWS_NGINX_ESTABA=0
+    systemctl is-active --quiet vpnpack-wgws 2>/dev/null && WGWS_ESTABA=1
+    wgws_interfaz_arriba && WGWS_WG_ESTABA=1
+    systemctl is-active --quiet nginx 2>/dev/null && WGWS_NGINX_ESTABA=1
+
+    echo "$ruta $interno 0 $propio $wg" > "$WGWS_CONF"
+    if nginx_instalado && ! wgws_nginx_aplicar; then
+        echo -e "${R}nginx -t no valida; revirtiendo.${N}"
+        wgws_revertir "$respaldo"; rm -rf "$respaldo"; pausa; return
+    fi
+    systemctl disable --now vpnpack-wgws 2>/dev/null
+    # Bajar la interfaz quita NAT/FORWARD/INPUT (PostDown) y
+    # despues ip_forward vuelve a su valor anterior.
+    systemctl disable --now "wg-quick@$WG_IFACE" 2>/dev/null
+    wgws_ipforward_revertir
+    if [ "$WGWS_NGINX_ESTABA" = "1" ]; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx
+    fi
+    rm -rf "$respaldo"
+    echo -e "${A}WireGuard WS desactivado (ruta, token, llaves y peers guardados).${N}"
+    pausa
+}
+
+wgws_rotar_token() {
+    local r
+    read -rp "Rotar el token? La config anterior deja de servir. (s/n): " r
+    [ "$r" = "s" ] || [ "$r" = "S" ] || return
+    mkdir -p "$CONF"
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 24 > "$WGWS_TOKEN"
+    else
+        head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$WGWS_TOKEN"
+        echo >> "$WGWS_TOKEN"
+    fi
+    chmod 600 "$WGWS_TOKEN"
+    # El puente lee el token en cada handshake; reiniciar es
+    # solo para cortar las conexiones ya abiertas con el viejo.
+    if systemctl is-active --quiet vpnpack-wgws 2>/dev/null; then
+        systemctl restart vpnpack-wgws
+    fi
+    echo -e "${V}Token rotado.${N}"
+    wgws_mostrar_datos
+    pausa
+}
+
+proto_wgws() {
+    local op
+    while true; do
+        encabezado
+        printf " ${V}WireGuard WS${N}  ${G}ruta %s · interno 127.0.0.1:%s · WG UDP local %s${N}\n" \
+            "$(wgws_ruta)" "$(wgws_conf | cut -d' ' -f2)" \
+            "$(wgws_puerto_wg)"
+        if wgws_activo; then
+            wgws_explicar_entrada
+        else
+            echo "WireGuard real por websocket tras Nginx (ruta propia"
+            echo "con token, SNI y Host libres, sin payload). Usa"
+            echo "Instalar/activar y luego crea los peers."
+        fi
+        echo
+        opciones 1 "Crear peer"           2 "Borrar peer"
+        opciones 3 "Listar peers"         4 "Renovar/extender dias"
+        opciones 5 "Ver config"           6 "Eliminar vencidos"
+        opciones 7 "Instalar/activar"     8 "Desactivar"
+        opciones 9 "Ruta/puerto WG"       10 "Ver ruta/token"
+        opciones 11 "Rotar token"         0 "Volver"
+        echo
+        read -rp "► Elige una opción: " op
+        case "$op" in
+            1) wgws_crear;;         2) wgws_borrar;;
+            3) wgws_listar;;        4) wgws_renovar;;
+            5) wgws_ver_config;;    6) wgws_limpiar_vencidos;;
+            7|9) wgws_instalar;;
+            8) wgws_desactivar;;
+            10) wgws_mostrar_datos; pausa;;
+            11) wgws_rotar_token;;
             0) return;;
         esac
     done
@@ -4704,6 +5884,7 @@ $(ws_location)
 $(meektls_location)
 $(xh2_location)
 $(xless_location)
+$(wgws_location)
     location / {
         return 404;
     }
@@ -5434,14 +6615,15 @@ menu_protocolos() {
         encabezado; estado
         echo " 1) OpenSSH        2) SSL+Nginx     3) WebSocket"
         echo " 4) V2Ray/Xray     5) MEEKTLS       6) XH2"
-        echo " 7) XLESS          8) $TCP_NOMBRE           9) $UDP_NOMBRE"
-        echo " 10) $DNS_NOMBRE           11) SlowDNS      0) Volver"
+        echo " 7) XLESS          8) WireGuard WS  9) $TCP_NOMBRE"
+        echo " 10) $UDP_NOMBRE           11) $DNS_NOMBRE           12) SlowDNS"
+        echo " 0) Volver"
         read -rp "Opcion: " op
         case "$op" in
             1) proto_openssh;; 2) proto_stunnel;; 3) proto_ws;;
             4) proto_xray;; 5) proto_meektls;; 6) proto_xh2;;
-            7) proto_xless;; 8) proto_tcp;; 9) proto_udp;;
-            10) proto_dns;; 11) proto_slowdns;;
+            7) proto_xless;; 8) proto_wgws;; 9) proto_tcp;;
+            10) proto_udp;; 11) proto_dns;; 12) proto_slowdns;;
             0) return;;
         esac
     done
@@ -5787,6 +6969,7 @@ herramienta_actualizar() {
        && curl -fsSL "$REPO_URL/vpnpack/meek" -o /tmp/meek.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/h2" -o /tmp/h2.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/xless" -o /tmp/xless.nuevo \
+       && curl -fsSL "$REPO_URL/vpnpack/wgws" -o /tmp/wgws.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/tcp" -o /tmp/tcp.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/udp" -o /tmp/udp.nuevo \
        && curl -fsSL "$REPO_URL/vpnpack/dns" -o /tmp/dns.nuevo \
@@ -5797,6 +6980,7 @@ herramienta_actualizar() {
         install -m 755 /tmp/meek.nuevo "$BASE/meek"
         install -m 755 /tmp/h2.nuevo "$BASE/h2"
         install -m 755 /tmp/xless.nuevo "$BASE/xless"
+        install -m 755 /tmp/wgws.nuevo "$BASE/wgws"
         install -m 755 /tmp/tcp.nuevo "$BASE/tcp"
         install -m 755 /tmp/udp.nuevo "$BASE/udp"
         install -m 755 /tmp/dns.nuevo "$BASE/dns"
@@ -5820,6 +7004,11 @@ herramienta_actualizar() {
             install -m 755 /tmp/xless.nuevo /usr/local/bin/vpnpack-xless
             systemctl is-active --quiet vpnpack-xless 2>/dev/null \
                 && systemctl restart vpnpack-xless
+        fi
+        if [ -e /usr/local/bin/vpnpack-wgws ]; then
+            install -m 755 /tmp/wgws.nuevo /usr/local/bin/vpnpack-wgws
+            systemctl is-active --quiet vpnpack-wgws 2>/dev/null \
+                && systemctl restart vpnpack-wgws
         fi
         if [ -e /usr/local/bin/vpnpack-tcp ]; then
             install -m 755 /tmp/tcp.nuevo /usr/local/bin/vpnpack-tcp
@@ -5851,10 +7040,10 @@ herramienta_actualizar() {
 herramienta_desinstalar() {
     local r; read -rp "Quitar $MARCA? No borra protocolos ni usuarios. (s/n): " r
     [ "$r" = "s" ] || return
-    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-h2 vpnpack-xless vpnpack-tcp vpnpack-udp vpnpack-dns vpnpack-checkuser 2>/dev/null
-    rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO" "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" "$XH2_SITIO" "$XH2_ACTIVO_SITIO" "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO"
+    systemctl disable --now vpnpack-limite.timer vpnpack-ws vpnpack-meektls vpnpack-h2 vpnpack-xless vpnpack-wgws vpnpack-tcp vpnpack-udp vpnpack-dns vpnpack-checkuser 2>/dev/null
+    rm -f "$WS_SITIO" "$WS_ACTIVO_SITIO" "$MEEKTLS_SITIO" "$MEEKTLS_ACTIVO_SITIO" "$XH2_SITIO" "$XH2_ACTIVO_SITIO" "$XLESS_SITIO" "$XLESS_ACTIVO_SITIO" "$WGWS_SITIO" "$WGWS_ACTIVO_SITIO"
     nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
-    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-h2 /usr/local/bin/vpnpack-xless /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns /usr/local/bin/vpnpack-checkuser
+    rm -f "/usr/local/bin/$COMANDO" /usr/local/bin/vpnpack-limitar /usr/local/bin/vpnpack-wsproxy /usr/local/bin/vpnpack-meektls /usr/local/bin/vpnpack-h2 /usr/local/bin/vpnpack-xless /usr/local/bin/vpnpack-wgws /usr/local/bin/vpnpack-tcp /usr/local/bin/vpnpack-udp /usr/local/bin/vpnpack-dns /usr/local/bin/vpnpack-checkuser
     rm -f /etc/systemd/system/vpnpack-*.service /etc/systemd/system/vpnpack-*.timer
     systemctl daemon-reload
     echo -e "${V}Panel desinstalado. Datos en $CONF y $BASE quedan como respaldo.${N}"
@@ -5912,17 +7101,17 @@ menu_principal() {
     opciones 8  "OpenSSH"               9  "SSL/TLS+Nginx"
     opciones 10 "WebSocket"             11 "V2Ray/Xray"
     opciones 12 "MEEKTLS"               13 "XH2"
-    opciones 14 "XLESS"                 15 "$TCP_NOMBRE"
-    opciones 16 "$UDP_NOMBRE"                17 "$DNS_NOMBRE"
-    opciones 18 "SlowDNS"
+    opciones 14 "XLESS"                 15 "WireGuard WS"
+    opciones 16 "$TCP_NOMBRE"                17 "$UDP_NOMBRE"
+    opciones 18 "$DNS_NOMBRE"                19 "SlowDNS"
 
     seccion "HERRAMIENTAS"
-    opciones 19 "Puertos / firewall"    20 "Prueba de velocidad"
-    opciones 21 "Fail2ban"              22 "Bot de Telegram"
-    opciones 23 "Banner SSH"            24 "CheckUser"
+    opciones 20 "Puertos / firewall"    21 "Prueba de velocidad"
+    opciones 22 "Fail2ban"              23 "Bot de Telegram"
+    opciones 24 "Banner SSH"            25 "CheckUser"
 
     seccion "SISTEMA"
-    opciones 25 "Actualizar script"     26 "Desinstalar panel"
+    opciones 26 "Actualizar script"     27 "Desinstalar panel"
     opciones 0  "Salir"
     echo
 }
@@ -5938,13 +7127,13 @@ while true; do
         8) proto_openssh;;        9) proto_stunnel;;
         10) proto_ws;;            11) proto_xray;;
         12) proto_meektls;;       13) proto_xh2;;
-        14) proto_xless;;         15) proto_tcp;;
-        16) proto_udp;;           17) proto_dns;;
-        18) proto_slowdns;;
-        19) herramienta_puertos;; 20) herramienta_speed;;
-        21) herramienta_fail2ban;; 22) herramienta_bot;;
-        23) herramienta_banner;; 24) herramienta_checkuser;;
-        25) herramienta_actualizar;; 26) herramienta_desinstalar;;
+        14) proto_xless;;         15) proto_wgws;;
+        16) proto_tcp;;           17) proto_udp;;
+        18) proto_dns;;           19) proto_slowdns;;
+        20) herramienta_puertos;; 21) herramienta_speed;;
+        22) herramienta_fail2ban;; 23) herramienta_bot;;
+        24) herramienta_banner;; 25) herramienta_checkuser;;
+        26) herramienta_actualizar;; 27) herramienta_desinstalar;;
         0) exit 0;;
     esac
 done
