@@ -413,6 +413,14 @@ func (srv *servidor) atender(w http.ResponseWriter, r *http.Request) {
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
+	// Trama PAD inmediata: tras Nginx grpc_pass las cabeceras
+	// de respuesta pueden quedar retenidas hasta el primer
+	// DATA del upstream, y el cliente espera el :status antes
+	// de mandar su PING: sin este DATA inicial ambos lados se
+	// esperan (visto en VPS real: peticiones subian, flujos y
+	// bytes a cero, app en "el servidor no respondio"). El
+	// cliente ignora PAD.
+	c.encolarControl(tramaPAD, 0, nil)
 
 	// Si el cliente se va, cortar la sesion aunque el lector de
 	// subida este bloqueado en otra cosa.
